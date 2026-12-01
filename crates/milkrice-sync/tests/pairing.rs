@@ -95,8 +95,9 @@ fn a_stranger_without_the_qr_cannot_get_in_and_cannot_lock_the_phone_out() {
     let evil = pair::make_request(&ed, &guess, &evil_pub, br#"{"name":"Your iPhone","kind":"iphone"}"#, &h(1)).unwrap();
     std::fs::create_dir_all(mac.pair_dir()).unwrap();
     std::fs::write(req_path(&mac, &p), serde_json::to_vec(&evil).unwrap()).unwrap();
-    assert!(p.poll().is_err(), "the forged request doesn't authenticate");
+    assert!(p.poll().unwrap().is_none(), "the forged request doesn't authenticate, and the Mac keeps waiting");
     assert!(p.accept(&mac).is_err(), "and nothing can be accepted");
+    assert!(p.poll().unwrap().is_none(), "still waiting on the next poll");
     // The real phone (which did scan the QR) still gets through.
     let phone = Joiner::start(&d.0, &p.qr, &phone_card()).unwrap();
     assert_eq!(p.poll().unwrap().unwrap().code, phone.code());

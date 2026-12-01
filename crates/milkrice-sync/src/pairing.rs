@@ -17,6 +17,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroize;
 
 /// How long a QR code stays good. A photo of the screen is useless after this.
 pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
@@ -31,14 +32,13 @@ pub struct Pairing {
     invite: Invite,
     pub qr: String,
     req_path: PathBuf,
-    resp_path: PathBuf,
     deadline: Instant,
     pending: Option<(Derived, DeviceCard)>,
 }
 
 impl Drop for Pairing {
     fn drop(&mut self) {
-        self.secret = [0; 32];
+        self.secret.zeroize();
     }
 }
 
@@ -89,8 +89,7 @@ impl Pairing {
         let invite = Invite { vault_id: vault.vault_id, session: crypto::random_bytes(), mac_pub: pair::public_key(&secret) };
         let qr = invite.to_qr();
         let req_path = vault.pair_dir().join(format!("{}.req", invite.session_hex()));
-        let resp_path = vault.pair_dir().join(format!("{}.resp", invite.session_hex()));
-        Self { secret, invite, qr, req_path, resp_path, deadline: Instant::now() + ttl, pending: None }
+        Self { secret, invite, qr, req_path, deadline: Instant::now() + ttl, pending: None }
     }
 
     pub fn invite(&self) -> &Invite {
@@ -112,7 +111,10 @@ impl Pairing {
         }
         let Ok(b) = read_capped(&self.req_path, MAX_PAIR_FILE) else { return Ok(None) };
         let Ok(req) = serde_json::from_slice::<Request>(&b) else { return Ok(None) }; // still being written
-        let (d, card) = pair::open_request(&self.secret, &self.invite, &req)?;
+        // Anyone who can write to the folder can drop a request here. One that doesn't
+        // authenticate is waited out, not an error, so it can't end the pairing; the real
+        // phone's request replaces it.
+        let Ok((d, card)) = pair::open_request(&self.secret, &self.invite, &req) else { return Ok(None) };
         let card: DeviceCard = serde_json::from_slice(&card).context("bad device card in pairing request")?;
         let j = Joining { name: display_name(&card.name), code: d.code.clone() };
         self.pending = Some((d, card));
@@ -133,9 +135,6 @@ impl Pairing {
     /// Give up (or the codes didn't match): nothing is shared.
     pub fn cancel(&self) {
         let _ = std::fs::remove_file(&self.req_path);
-        if self.pending.is_none() {
-            let _ = std::fs::remove_file(&self.resp_path);
-        }
     }
 }
 
@@ -150,7 +149,7 @@ pub struct Joiner {
 
 impl Drop for Joiner {
     fn drop(&mut self) {
-        self.secret = [0; 32];
+        self.secret.zeroize();
     }
 }
 
@@ -188,9 +187,10 @@ impl Joiner {
         let Ok(b) = read_capped(&self.resp_path, MAX_PAIR_FILE) else { return Ok(None) };
         let Ok(resp) = serde_json::from_slice::<Response>(&b) else { return Ok(None) };
         let (key_id, key) = pair::open_grant(&self.derived, &self.invite, &resp)?;
-        let v = Vault::open(&self.root, key)?;
+        let mut v = Vault::open(&self.root, key)?;
         ensure!(v.vault_id == self.invite.vault_id, "the sync folder holds a different vault than the QR code named");
         let _ = std::fs::remove_file(&self.resp_path);
-        Ok(Some(Vault { key_id, ..v }))
+        v.key_id = key_id;
+        Ok(Some(v))
     }
 }

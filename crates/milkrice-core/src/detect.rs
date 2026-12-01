@@ -1,5 +1,4 @@
 //! Meeting detection without calendar: is another app using the mic, and which meeting apps run.
-//! OWNER: calendar worker.
 
 /// True when any process is using the default input device (CoreAudio
 /// kAudioDevicePropertyDeviceIsRunningSomewhere). Includes us when we are recording.
@@ -34,7 +33,7 @@ pub fn meeting_app_capturing_input() -> Option<Option<String>> {
 }
 
 /// Meeting app name for a process bundle id, including helper processes ("<app id>.<helper>").
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only called from macOS code"))]
 fn meeting_app_for_process(bundle_id: &str) -> Option<&'static str> {
     meeting_app_name(bundle_id).or_else(|| {
         let (parent, _) = bundle_id.rsplit_once('.')?;
@@ -175,21 +174,21 @@ mod imp {
         (status == 0).then_some(value)
     }
 
-    pub fn output_in_use() -> bool {
-        match get_u32(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE) {
+    /// True when any process is using the default device read from `selector`.
+    fn default_device_running(selector: u32) -> bool {
+        match get_u32(SYSTEM_OBJECT, selector) {
+            // 0 is kAudioObjectUnknown: there is no such device.
             Some(dev) if dev != 0 => get_u32(dev, IS_RUNNING_SOMEWHERE).map(|v| v != 0).unwrap_or(false),
             _ => false,
         }
     }
 
+    pub fn output_in_use() -> bool {
+        default_device_running(DEFAULT_OUTPUT_DEVICE)
+    }
+
     pub fn mic_in_use() -> bool {
-        let Some(dev) = get_u32(SYSTEM_OBJECT, DEFAULT_INPUT_DEVICE) else {
-            return false;
-        };
-        if dev == 0 {
-            return false; // kAudioObjectUnknown: no input device
-        }
-        get_u32(dev, IS_RUNNING_SOMEWHERE).map(|v| v != 0).unwrap_or(false)
+        default_device_running(DEFAULT_INPUT_DEVICE)
     }
 
     pub fn running_meeting_apps() -> Vec<String> {

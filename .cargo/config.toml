@@ -1,0 +1,7 @@
+# The ScreenCaptureKit bindings link the Swift concurrency runtime as @rpath/libswift_Concurrency.dylib,
+# which lives in /usr/lib/swift. Set here once so every binary gets it, tests included.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-rpath,/usr/lib/swift"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-rpath,/usr/lib/swift"]

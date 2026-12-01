@@ -3,7 +3,7 @@
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::f32::consts::PI;
 
-pub const SAMPLE_RATE: usize = 16_000;
+pub const SAMPLE_RATE: usize = crate::SAMPLE_RATE as usize;
 pub const NUM_BINS: usize = 80;
 pub const FRAME_LEN: usize = 400;
 pub const FRAME_SHIFT: usize = 160;

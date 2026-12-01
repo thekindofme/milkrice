@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses a different subset of these helpers")]
 use std::path::PathBuf;
 
 /// A fresh empty folder under the system temp dir, removed on drop.

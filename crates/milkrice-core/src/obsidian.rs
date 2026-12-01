@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-pub const START: &str = "<!-- milkrice:start — Milkrice updates this block; write your own notes outside it -->";
-pub const END: &str = "<!-- milkrice:end -->";
+const START: &str = "<!-- milkrice:start — Milkrice updates this block; write your own notes outside it -->";
+const END: &str = "<!-- milkrice:end -->";
 // Markers written by notes exported before the rename from Margin; still recognised so
 // existing notes are updated in place instead of getting a second block.
 const LEGACY_START: &str = "<!-- margin:start — Margin updates this block; write your own notes outside it -->";
@@ -82,10 +82,9 @@ fn yaml_str(s: &str) -> String {
 }
 
 /// Where a meeting's note lives: <root>/<folder>/<YYYY-MM-DD> <title>.md
-pub fn note_path(opts: &ExportOptions, m: &Meeting) -> PathBuf {
+fn note_path(opts: &ExportOptions, m: &Meeting) -> PathBuf {
     let local = m.created_at.with_timezone(&chrono::Local);
-    let title = if m.title.trim().is_empty() { "Untitled meeting".to_string() } else { m.title.clone() };
-    Path::new(&opts.root).join(&opts.folder).join(format!("{} {}.md", local.format("%Y-%m-%d"), sanitize(&title)))
+    Path::new(&opts.root).join(&opts.folder).join(format!("{} {}.md", local.format("%Y-%m-%d"), sanitize(&m.title)))
 }
 
 fn link(name: &str, on: bool) -> String {
@@ -93,7 +92,7 @@ fn link(name: &str, on: bool) -> String {
 }
 
 /// The Milkrice-owned block (front matter is handled separately).
-pub fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> String {
+fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> String {
     let mut o = String::new();
     let local = m.created_at.with_timezone(&chrono::Local);
     let people: Vec<String> = m.attendees.iter().filter(|a| !a.is_self).map(|a| link(&a.name, opts.link_people)).collect();
@@ -102,7 +101,7 @@ pub fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> Stri
     let date = if opts.link_daily_note { format!("[[{}]]", local.format("%Y-%m-%d")) } else { local.format("%Y-%m-%d").to_string() };
     let mut meta = format!("{date} · {}", local.format("%H:%M"));
     if m.duration_ms > 0 {
-        let _ = write!(meta, " · {} min", (m.duration_ms + 30_000) / 60_000);
+        let _ = write!(meta, " · {} min", crate::rounded_minutes(m.duration_ms));
     }
     if !people.is_empty() {
         let _ = write!(meta, " · with {}", people.join(", "));
@@ -139,14 +138,14 @@ pub fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> Stri
     o
 }
 
-pub fn render_front_matter(m: &Meeting, opts: &ExportOptions) -> String {
+fn render_front_matter(m: &Meeting, opts: &ExportOptions) -> String {
     let local = m.created_at.with_timezone(&chrono::Local);
     let mut f = String::from("---\n");
     let _ = writeln!(f, "title: {}", yaml_str(if m.title.trim().is_empty() { "Untitled meeting" } else { m.title.trim() }));
     let _ = writeln!(f, "date: {}", local.format("%Y-%m-%d"));
     let _ = writeln!(f, "time: \"{}\"", local.format("%H:%M"));
     if m.duration_ms > 0 {
-        let _ = writeln!(f, "duration_min: {}", (m.duration_ms + 30_000) / 60_000);
+        let _ = writeln!(f, "duration_min: {}", crate::rounded_minutes(m.duration_ms));
     }
     let people: Vec<String> = m.attendees.iter().filter(|a| !a.is_self).map(|a| yaml_str(&link(&a.name, opts.link_people))).collect();
     if !people.is_empty() {
@@ -168,9 +167,9 @@ pub fn render_front_matter(m: &Meeting, opts: &ExportOptions) -> String {
 }
 
 /// Replace Milkrice's block (and front matter) in an existing note, keeping the user's additions.
-pub fn merge(existing: &str, front: &str, block: &str) -> String {
-    // Keep any user front-matter keys we don't manage? Simpler and predictable: Milkrice owns the
-    // front matter; the user's notes live outside the block.
+fn merge(existing: &str, front: &str, block: &str) -> String {
+    // Milkrice owns the whole front matter (keys the user added there are not kept); the user's
+    // own text lives outside the block.
     // Notes that came back from another device or tool may use CRLF line endings.
     let normalized;
     let existing = if existing.contains("\r\n") {
@@ -214,7 +213,10 @@ pub fn export(m: &Meeting, segs: &[Segment], opts: &ExportOptions, previous: Opt
     if let Some(prev) = previous.filter(|p| *p != path && p.is_file()) {
         if existing.is_none() {
             existing = std::fs::read_to_string(prev).ok();
-            std::fs::rename(prev, &path).ok();
+            // If the old note can't be moved it stays behind as a duplicate of the one written below.
+            if let Err(e) = std::fs::rename(prev, &path) {
+                log::warn!("could not move {} to {}: {e}", prev.display(), path.display());
+            }
         }
     }
     let content = merge(existing.as_deref().unwrap_or(""), &render_front_matter(m, opts), &render_block(m, segs, opts));
