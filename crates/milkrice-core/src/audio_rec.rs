@@ -384,10 +384,22 @@ fn decode_to_wav(src: &Path, dst: &Path, rate: Option<u32>) -> Result<()> {
 /// `<offset>.split.<ext>`. Writes the per-side outline first, while the sides are still apart.
 /// Returns false when the file already has the current layout.
 pub fn remix_split_recording(path: &Path) -> Result<bool> {
-    if read_peaks_cache(path).is_some_and(|p| p.layout == LAYOUT_MIX) {
-        return Ok(false);
-    }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4a").to_string();
+    // Left over from a conversion that was interrupted (app quit): start again.
+    for t in ["remix.src.wav", "remix.tmp.wav", &format!("remix.{ext}")] {
+        let _ = std::fs::remove_file(path.with_extension(t));
+    }
+    match read_peaks_cache(path) {
+        Some(p) if p.layout == LAYOUT_MIX => return Ok(false),
+        // Outlines written before the layout marker existed: files from the both-speakers
+        // recorder are 48 kHz and newer than it; mark them instead of mixing them twice.
+        Some(mut p) if is_unmarked_mix(path) => {
+            p.layout = LAYOUT_MIX.into();
+            std::fs::write(path.with_extension("peaks.json"), serde_json::to_vec(&p)?)?;
+            return Ok(false);
+        }
+        _ => {}
+    }
     let backup = path.with_extension(format!("split.{ext}"));
     anyhow::ensure!(!backup.exists(), "{} already exists", backup.display());
     let mut outline = decode_peaks(path, true)?;
@@ -437,6 +449,28 @@ pub fn remix_split_recording(path: &Path) -> Result<bool> {
     outline.layout = LAYOUT_MIX.into();
     std::fs::write(path.with_extension("peaks.json"), serde_json::to_vec(&outline)?)?;
     Ok(true)
+}
+
+/// When recordings started mixing both voices into both channels (before that, every file was
+/// mic left / call right).
+const MIX_SINCE_UNIX: u64 = 1795396702; // 2026-11-23T01:18:22Z
+
+/// A recording made by the both-speakers recorder before peaks.json carried a layout: 48 kHz
+/// (older layouts were 16 kHz, or 48 kHz from builds before the mix) and newer than the mix.
+fn is_unmarked_mix(path: &Path) -> bool {
+    let newer = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|d| d.as_secs() >= MIX_SINCE_UNIX);
+    newer && sample_rate(path).is_some_and(|r| r >= 44_100)
+}
+
+fn sample_rate(path: &Path) -> Option<u32> {
+    let out = std::process::Command::new("/usr/bin/afinfo").arg(path).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.trim_start().starts_with("Data format:"))?;
+    line.split(',').find_map(|part| part.trim().strip_suffix(" Hz")?.trim().parse().ok())
 }
 
 /// Bring every kept recording to the current layout (see `remix_split_recording`). Returns how
@@ -534,9 +568,11 @@ mod tests {
         assert!(recordings_in(&dir).is_empty(), "an unfinished recording must not be listed");
         let tone: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         let hi: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.02).sin() * 0.3).collect();
-        r.write(AudioSource::Mic, &tone, &hi);
-        r.write(AudioSource::System, &tone[..8000], &[]); // starts late -> padded; upsampled
-        r.write(AudioSource::Mic, &tone, &hi);
+        // Fixed timestamps: a slow machine must not look like a capture gap.
+        let t0 = Instant::now();
+        r.write_at(AudioSource::Mic, &tone, &hi, t0);
+        r.write_at(AudioSource::System, &tone[..8000], &[], t0); // starts late -> padded; upsampled
+        r.write_at(AudioSource::Mic, &tone, &hi, t0);
         let out = r.finish().unwrap();
         assert!(out.is_file());
         assert!(!base.with_extension("rec.wav").exists());
@@ -606,6 +642,21 @@ mod tests {
         let (l, r) = read_stereo(&path);
         assert!(rms(&r[2000..14000]) > 0.1 && rms(&l[18000..30000]) > 0.1, "voices not in both channels");
         assert!(!remix_split_recording(&path).unwrap(), "converted twice");
+
+        // A both-speakers recording from before peaks.json had a layout is left alone.
+        let t = Instant::now();
+        let rec = dir.join("5").with_extension("m4a");
+        let mut r = AudioRecorder::create(&dir.join("5")).unwrap();
+        r.write_at(AudioSource::Mic, &[], &[0.2; 48_000], t);
+        r.write_at(AudioSource::System, &[], &[0.2; 48_000], t);
+        assert_eq!(r.finish().unwrap(), rec);
+        let cache = rec.with_extension("peaks.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("layout");
+        std::fs::write(&cache, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(!remix_split_recording(&rec).unwrap(), "a mixed recording was mixed again");
+        assert!(!rec.with_extension("split.m4a").exists());
+        assert_eq!(read_peaks_cache(&rec).unwrap().layout, LAYOUT_MIX);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -620,9 +671,10 @@ mod tests {
         let far = noise(6 * sec, &mut seed);
         let delay = sec / 10; // 100 ms speaker-to-mic
         let mic: Vec<f32> = (0..far.len()).map(|i| if i >= delay { far[i - delay] * 0.3 } else { 0.0 }).collect();
+        let t0 = Instant::now();
         for (f, m) in far.chunks(sec / 10).zip(mic.chunks(sec / 10)) {
-            r.write(AudioSource::System, &[], f);
-            r.write(AudioSource::Mic, &[], m);
+            r.write_at(AudioSource::System, &[], f, t0);
+            r.write_at(AudioSource::Mic, &[], m, t0);
         }
         let out = r.finish().unwrap();
         let p = peaks(&out).unwrap();
