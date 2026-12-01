@@ -138,7 +138,7 @@ svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width:
 
 /* ---------- note */
 .note-head { margin-bottom: 18px; }
-.title-input { width: 100%; border: 0; outline: none; background: none; font: 500 32px/1.2 var(--serif); color: var(--ink); padding: 0; letter-spacing: -0.012em; }
+.title-input { display: block; width: 100%; border: 0; outline: none; background: none; font: 500 32px/1.2 var(--serif); color: var(--ink); padding: 0; letter-spacing: -0.012em; resize: none; overflow: hidden; overflow-wrap: anywhere; text-wrap: pretty; }
 .title-input::placeholder { color: var(--ink-3); }
 .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 10px; color: var(--ink-2); font-size: 12.5px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 99px; background: var(--paper-2); border: 1px solid var(--line); font-size: 12px; color: var(--ink-2); }
@@ -536,3 +536,20 @@ body:has(#devPop) #sysWarn { display: none; }
 .build-info { margin-top: 28px; color: var(--ink-3); font-size: 12px; }
 .build-info .mono { font-family: var(--mono); }
 .build-info .dev-tag { color: var(--ember); font-weight: 600; }
+/* Hiding calendar meetings: ⋯ on hover, undo toast, and the list of hidden ones. */
+.toast.has-action { display: flex; align-items: center; gap: 14px; pointer-events: auto; }
+.toast-act { border: 0; background: none; padding: 0; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.event-card .ev-more { width: 28px; height: 28px; opacity: 0; transition: opacity 0.12s; }
+.event-card:hover .ev-more, .event-card .ev-more:focus-visible { opacity: 1; }
+.section-links { display: inline-flex; gap: 14px; align-items: baseline; }
+.link.quiet { color: var(--ink-3); font-weight: 400; font-size: 12.5px; }
+.link.quiet:hover { color: var(--ink); }
+.hid-pop { width: 280px; padding: 6px 4px; }
+.hid-h { padding: 4px 10px 6px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; }
+.hid-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px; border-radius: 7px; }
+.hid-row:hover { background: var(--paper-2); }
+.hid-row > span { min-width: 0; display: flex; flex-direction: column; }
+.hid-row b { font-weight: 550; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hid-row small { font-size: 12px; color: var(--ink-3); }
+#hiddenEvs .row { border-bottom: 0; padding-bottom: 8px; }
+.hid-list { margin: 0 0 12px; border: 1px solid var(--line); border-radius: var(--radius); padding: 4px; }
