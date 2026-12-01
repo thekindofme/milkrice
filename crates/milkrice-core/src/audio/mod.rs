@@ -1,4 +1,4 @@
-//! Audio capture. OWNER: audio worker.
+//! Audio capture.
 //! Mic via cpal, system audio (everyone else on the call) via ScreenCaptureKit on macOS.
 //! Every frame sent downstream is 16 kHz mono f32 (see `crate::SAMPLE_RATE`).
 use crate::types::{AudioFrame, AudioSource};
