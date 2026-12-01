@@ -627,6 +627,64 @@ pub fn meeting_audio(id: String) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// Bundle id of the released app; local builds use their own (see scripts/install-dev.sh).
+pub const RELEASE_IDENTIFIER: &str = "com.yasithfernando.milkrice";
+
+/// Which code this app was built from, for the log and Settings. Anything other than the
+/// released app built from a clean `main` (or a release tag) is a dev build.
+pub fn build_info(id: &str) -> Value {
+    let branch = env!("MILKRICE_GIT_BRANCH");
+    let dirty = env!("MILKRICE_GIT_DIRTY") == "true";
+    let release = id == RELEASE_IDENTIFIER && !dirty && (branch == "main" || branch == "HEAD");
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("MILKRICE_GIT_SHA"),
+        "branch": branch,
+        "dirty": dirty,
+        "built": env!("MILKRICE_BUILD_TIME"),
+        "dev": !release || cfg!(debug_assertions),
+        "identifier": id,
+    })
+}
+
+pub fn build_summary(id: &str) -> String {
+    let b = build_info(id);
+    format!(
+        "Milkrice {} build {}{} ({}{}), built {}, {}",
+        b["version"].as_str().unwrap_or(""),
+        b["commit"].as_str().unwrap_or(""),
+        if b["dirty"].as_bool().unwrap_or(false) { "+changes" } else { "" },
+        b["branch"].as_str().unwrap_or(""),
+        if b["dev"].as_bool().unwrap_or(false) { ", dev build" } else { "" },
+        b["built"].as_str().unwrap_or(""),
+        id
+    )
+}
+
+#[tauri::command]
+pub fn get_build_info(app: AppHandle) -> Value {
+    build_info(&app.config().identifier)
+}
+
+/// Loudness outline of each kept recording (for the playback timeline), in `meeting_audio` order.
+#[tauri::command]
+pub async fn meeting_audio_peaks(id: String) -> R<Value> {
+    blocking(move || {
+        let parts = milkrice_core::audio_rec::recordings(&id);
+        Ok(json!(parts
+            .into_iter()
+            .map(|(offset_ms, p)| match milkrice_core::audio_rec::peaks(&p) {
+                Ok(pk) => json!({"offset_ms": offset_ms, "step_ms": pk.step_ms, "mic": pk.mic, "call": pk.call, "sides": pk.sides}),
+                Err(e) => {
+                    log::warn!("recording outline: {e:#}");
+                    json!({"offset_ms": offset_ms, "step_ms": 0, "mic": [], "call": []})
+                }
+            })
+            .collect::<Vec<_>>()))
+    })
+    .await
+}
+
 #[tauri::command]
 pub fn delete_meeting_audio(id: String) -> R<()> {
     milkrice_core::audio_rec::delete_recordings(&id).map_err(e)

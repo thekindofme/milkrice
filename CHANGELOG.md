@@ -4,6 +4,15 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 
 ## Unreleased
 
+- Settings shows which build is running (version, commit, and "Dev build" for local builds), and `milkrice.log` records it at every launch
+- Fix: with AirPods or a headset as the output, their microphone could be mixed into the other participants' audio; switching output devices mid-call no longer shows a "call audio stopped" warning or duplicates audio
+- Call audio uses ScreenCaptureKit until System Audio Recording is allowed (Milkrice asks at launch), so the first recording after updating isn't silent
+- Older recordings are converted at launch so both voices play from both speakers; the original is kept next to each as `<offset>.split.m4a`
+- Playback is paused while recording, so replaying a meeting doesn't end up in the transcript
+- Fix: the other side of iPhone calls on the Mac (Continuity) and FaceTime calls was not captured, so it was missing from transcripts and kept recordings. Call audio now comes from a Core Audio process tap, which also hears system services such as `avconferenced`; ScreenCaptureKit remains the fallback. macOS may ask once for System Audio Recording permission
+- Kept recordings are now 48 kHz at 128 kbps (about 60 MB an hour, was 16 kHz at 64 kbps) so they sound like the call, not a phone line. Transcription still uses its own 16 kHz stream and is unaffected when recordings are off
+- Kept recordings: the call audio that leaks into your mic through the speakers is removed (WebRTC AEC3 echo canceller), so the other person isn't heard twice. When a capture briefly drops out (macOS reconfigures the mic as a call starts) the gap is kept as silence instead of shifting one side out of step
+- Kept recordings play both voices from both speakers (you slightly left, the call slightly right) instead of you only on the left and the call only on the right
 - Hide meetings from Coming up: right-click one (or use its ⋯ on Home) to hide every occurrence of a recurring meeting such as Yoga, or just this one, with Undo in the toast. Hidden meetings get no nudge and no auto-record; "N hidden" next to Coming up and Settings › Calendar list them to show again
 - Privacy: Ollama "cloud" models (which run on ollama.com) are no longer picked automatically; with no local model, notes fail with a message saying how to fix it
 - Privacy: secret iCal feed addresses no longer appear in errors or `milkrice.log`; model, speaker-model and calendar downloads require HTTPS; the data folder is created owner-only (0700); Codex's temporary output file is deleted when a run fails

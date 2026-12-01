@@ -29,6 +29,7 @@ const REQUESTED_CHANNELS: u32 = 2;
 
 struct Handler {
     tx: Sender<AudioFrame>,
+    hires: bool,
     state: Mutex<State>,
 }
 
@@ -84,7 +85,7 @@ impl Handler {
         }
 
         if resampler.as_ref().map(|r| r.input_rate()) != Some(rate) {
-            match Mono16k::new(rate) {
+            match Mono16k::with_hires(rate, self.hires) {
                 Ok(r) => *resampler = Some(r),
                 Err(e) => {
                     log::error!("system audio resampler: {e}");
@@ -93,9 +94,9 @@ impl Handler {
             }
         }
         if let Some(r) = resampler.as_mut() {
-            r.push(mono, |samples| {
+            r.push(mono, |samples, hires| {
                 if !*closed
-                    && self.tx.send(AudioFrame { source: AudioSource::System, samples }).is_err()
+                    && self.tx.send(AudioFrame { source: AudioSource::System, samples, hires }).is_err()
                 {
                     *closed = true;
                 }
@@ -112,7 +113,7 @@ impl SCStreamOutputTrait for Handler {
     }
 }
 
-pub fn start(tx: Sender<AudioFrame>, errors: Option<super::CaptureErrors>) -> Result<CaptureHandle> {
+pub fn start(tx: Sender<AudioFrame>, errors: Option<super::CaptureErrors>, hires: bool) -> Result<CaptureHandle> {
     if !permitted() {
         return Err(anyhow!(
             "Screen Recording permission not granted (needed to capture system audio)"
@@ -155,7 +156,7 @@ pub fn start(tx: Sender<AudioFrame>, errors: Option<super::CaptureErrors>) -> Re
     .map_err(|e| anyhow!("SCStream: {e}"))?;
     stream
         .add_output_handler(
-            Handler { tx, state: Mutex::new(State::default()) },
+            Handler { tx, hires, state: Mutex::new(State::default()) },
             SCStreamOutputType::Audio,
         )
         .map_err(|e| anyhow!("add audio handler: {e}"))?;

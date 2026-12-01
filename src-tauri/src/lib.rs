@@ -38,6 +38,7 @@ pub fn run() {
         .manage(AppState::new(store))
         .setup(|app| {
             let handle = app.handle().clone();
+            log::info!("{}", commands::build_summary(&handle.config().identifier));
             tray::init(&handle)?;
             migrate_login_item(&handle);
             if let Ok(dir) = std::env::var("MILKRICE_SELFTEST") {
@@ -54,7 +55,14 @@ pub fn run() {
                 if n > 0 {
                     log::info!("deleted {n} recordings older than {days} days");
                 }
+                // Older recordings had you on the left channel only and the call on the right:
+                // convert them so both voices play from both speakers (originals kept).
+                let n = milkrice_core::audio_rec::remix_all_split_recordings();
+                if n > 0 {
+                    log::info!("converted {n} recordings to the both-speakers layout");
+                }
             });
+            milkrice_core::audio::ask_call_audio_permission_if_unknown();
             scheduler::spawn(handle.clone());
             sync::spawn(handle.clone());
             // If the app was moved, ~/.local/bin/milkrice may point at the old location: fix it.
@@ -126,6 +134,8 @@ pub fn run() {
             commands::update_segment,
             commands::delete_meeting,
             commands::meeting_audio,
+            commands::meeting_audio_peaks,
+            commands::get_build_info,
             commands::delete_meeting_audio,
             commands::audio_storage,
             commands::rename_speaker,
