@@ -348,23 +348,31 @@ pub fn hidden_events(state: State<AppState>) -> Vec<HiddenEvent> {
 #[tauri::command]
 pub fn hide_event(app: AppHandle, state: State<AppState>, event_id: String, series: bool) -> R<HiddenEvent> {
     let ev = state.events.lock().iter().find(|e| e.id == event_id).cloned().ok_or("That event is no longer on your calendar")?;
-    let series = series && ev.recurring;
+    // Without an identifier there is no series to hide, only this occurrence.
+    let series = series && ev.recurring && !ev.series_id().is_empty();
     let h = HiddenEvent {
         key: if series { ev.series_id().to_string() } else { ev.id.clone() },
         title: ev.title.trim().to_string(),
         series,
         start: if series { None } else { Some(ev.start) },
     };
-    let mut s = state.settings();
     let cutoff = chrono::Utc::now() - chrono::Duration::days(1);
-    s.hidden_events.retain(|x| x.key != h.key && x.start.is_none_or(|t| t > cutoff));
-    s.hidden_events.push(h.clone());
-    // A "meeting is starting" nudge for it goes too.
-    let nudged = state.prompt.lock().as_ref().and_then(|p| p.event.as_ref()).is_some_and(|pe| s.is_hidden(pe));
-    state.save_settings(s).map_err(e)?;
-    if nudged {
+    let prompted = state.prompt.lock().as_ref().and_then(|p| p.event.clone());
+    let nudged = state
+        .update_settings(|s| {
+            s.hidden_events.retain(|x| x.key != h.key && x.start.is_none_or(|t| t > cutoff));
+            s.hidden_events.push(h.clone());
+            prompted.as_ref().filter(|pe| s.is_hidden(pe)).cloned()
+        })
+        .map_err(e)?;
+    // A "meeting is starting" nudge for it goes too. Forgetting that it was shown lets the
+    // scheduler bring it back (and auto-record start) if the hide is undone.
+    if let Some(pe) = nudged {
         *state.prompt.lock() = None;
         let _ = app.emit("prompt", Value::Null);
+        if state.store.event_flag(&pe.id).as_deref() == Some("prompted") {
+            let _ = state.store.clear_event_flag(&pe.id);
+        }
     }
     events_changed(&app);
     Ok(h)
@@ -372,9 +380,7 @@ pub fn hide_event(app: AppHandle, state: State<AppState>, event_id: String, seri
 
 #[tauri::command]
 pub fn unhide_event(app: AppHandle, state: State<AppState>, key: String) -> R<()> {
-    let mut s = state.settings();
-    s.hidden_events.retain(|x| x.key != key);
-    state.save_settings(s).map_err(e)?;
+    state.update_settings(|s| s.hidden_events.retain(|x| x.key != key)).map_err(e)?;
     events_changed(&app);
     Ok(())
 }

@@ -526,6 +526,11 @@ impl Store {
             .flatten()
     }
 
+    pub fn clear_event_flag(&self, event_id: &str) -> Result<()> {
+        self.conn.lock().execute("DELETE FROM event_flags WHERE event_id=?1", [event_id])?;
+        Ok(())
+    }
+
     pub fn set_event_flag(&self, event_id: &str, flag: &str) -> Result<()> {
         self.conn.lock().execute(
             "INSERT INTO event_flags (event_id,flag) VALUES (?1,?2) ON CONFLICT(event_id) DO UPDATE SET flag=excluded.flag",

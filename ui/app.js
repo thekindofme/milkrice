@@ -66,7 +66,7 @@ function toast(msg, ms = 2600, action) {
     const b = document.createElement("button");
     b.className = "toast-act";
     b.textContent = action.label;
-    b.onclick = () => { t.classList.remove("show"); action.run(); };
+    b.onclick = () => { if (!t.classList.contains("show")) return; t.classList.remove("show"); action.run(); };
     t.append(b);
   }
   t.classList.add("show");
@@ -76,6 +76,8 @@ function toast(msg, ms = 2600, action) {
 const fail = (e) => toast(String(e?.message ?? e));
 
 // ------------------------------------------------------------------ formatting
+// Titles from calendars and AI suggestions can hold line breaks; a title is one line.
+const oneLine = (s) => s.replace(/\s*[\r\n]+\s*/g, " ");
 const fmtTime = (d) => new Date(d).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const fmtDur = (ms) => {
   const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
@@ -424,9 +426,11 @@ function openHiddenPop(anchor) {
   pop.style.top = `${r.bottom + 6}px`;
   setTimeout(() => document.addEventListener("mousedown", ctxOutside, true), 0);
 }
-function renderHiddenSettings() {
+async function renderHiddenSettings() {
   const box = $("#hiddenEvs");
   if (!box) return;
+  // S.hidden is only filled when Coming up refreshes, which may not have happened yet.
+  S.hidden = await invoke("hidden_events").catch(() => S.hidden);
   box.innerHTML = S.hidden.length ? `<div class="row"><div class="rl"><b>Hidden meetings</b><span>Not shown in Coming up, and Milkrice won't nudge you or record them.</span></div></div>
     <div class="hid-list">${hiddenRowsHtml()}</div>` : "";
   box.querySelectorAll("[data-unhide]").forEach((b) => (b.onclick = () => unhideEvent(b.dataset.unhide)));
@@ -788,7 +792,7 @@ function renderNote(v, soft) {
   const tplOpts = (S.templates.length ? S.templates : [{ id: "auto", name: "Auto" }])
     .map((t) => `<option value="${t.id}" ${t.id === m.template ? "selected" : ""}>${esc(t.name)}</option>`).join("");
   let h = `<div class="page"><div class="note-head">
-    <textarea id="titleInput" class="title-input" rows="1" placeholder="Untitled meeting" spellcheck="false">${esc(m.title)}</textarea>
+    <textarea id="titleInput" class="title-input" rows="1" placeholder="Untitled meeting" spellcheck="false">${esc(oneLine(m.title ?? ""))}</textarea>
     <div class="meta">
       <span class="chip">${ICON.cal}${esc(new Date(m.created_at).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }))} · ${fmtTime(m.created_at)}</span>
       ${m.duration_ms ? `<span class="chip">${fmtDur(m.duration_ms)}</span>` : ""}
@@ -1035,7 +1039,10 @@ function chatHtml(d) {
 
 // Long titles wrap onto more lines rather than being clipped, so the whole title is always visible.
 function fitTitle(el) { if (!el) return; el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; }
-window.addEventListener("resize", () => fitTitle($("#titleInput")));
+// The column also changes width without a window resize (sidebar, chat pane), and the serif
+// face can arrive after the first measure; either leaves a wrapped title clipped.
+const titleSizer = new ResizeObserver(() => fitTitle($("#titleInput")));
+document.fonts?.ready.then(() => fitTitle($("#titleInput")));
 function autoGrow(el) { el.style.height = "auto"; el.style.height = Math.max(320, el.scrollHeight) + "px"; }
 
 let saveTimer = null;
@@ -1048,10 +1055,22 @@ function bindNote(v) {
   if (sn) sn.onclick = async () => { await invoke("dismiss_folder_suggestion", { meetingId: m.id }).catch(fail); await refreshDetail(); };
   const title = $("#titleInput");
   fitTitle(title);
+  titleSizer.disconnect();
+  titleSizer.observe(title.parentElement);
   // A title is one line of text that wraps to fit, so Return leaves the field instead of adding a line break.
-  title.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); title.blur(); } };
+  // WebKit sends the Return that commits a Japanese, Chinese or Korean candidate with
+  // isComposing false but keyCode 229; that one must not leave the field.
+  title.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); title.blur(); } };
+  title.onpaste = (e) => {
+    const text = e.clipboardData?.getData("text/plain");
+    if (text == null || !/[\r\n]/.test(text)) return;
+    e.preventDefault();
+    // Keeps the caret where the paste ends, which assigning title.value would not.
+    title.setRangeText(oneLine(text).trim(), title.selectionStart, title.selectionEnd, "end");
+    title.dispatchEvent(new Event("input"));
+  };
   title.oninput = () => {
-    if (/[\r\n]/.test(title.value)) title.value = title.value.replace(/\s*[\r\n]+\s*/g, " ");
+    if (/[\r\n]/.test(title.value)) title.value = oneLine(title.value);
     fitTitle(title);
     clearTimeout(title._t); title._t = setTimeout(() => invoke("update_meeting", { id: m.id, field: "title", value: title.value }).then(loadMeetings), 400); m.title = title.value; };
   const ed = $("#notesEditor");
