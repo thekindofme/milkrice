@@ -21,6 +21,9 @@ struct Rt {
     vault: Option<(String, Arc<Vault>)>,
     pairing: Option<Pairing>,
     last_ok: Option<DateTime<Utc>>,
+    /// Meetings from other devices and unreadable files, as of the last pass, so status doesn't
+    /// decrypt every record again.
+    last_counts: Option<(usize, usize)>,
     error: Option<String>,
     /// Meetings whose notes are being written for an iPhone right now.
     writing: HashSet<String>,
@@ -90,6 +93,7 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
         let changed = g.error.is_some() || g.last_ok.is_none();
         g.error = None;
         g.last_ok = Some(Utc::now());
+        g.last_counts = Some((r.meetings_from_others, r.problems.len()));
         changed
     };
     if first_ok || !r.imported.is_empty() {
@@ -147,18 +151,22 @@ fn notes_of(app: &AppHandle, id: &str) -> Option<String> {
 
 pub fn status() -> Value {
     let icloud = desktop::icloud_drive().exists();
-    let base = json!({
-        "setup": false,
-        "icloud_available": icloud,
-        "default_folder": desktop::default_folder(),
-        "default_has_vault": desktop::folder_has_vault(&desktop::default_folder()),
-    });
-    let Ok(cfg) = desktop::config() else { return base };
-    let (last_ok, error, pairing) = {
-        let g = rt().0.lock();
-        (g.last_ok, g.error.clone(), g.pairing.is_some())
+    let Ok(cfg) = desktop::config() else {
+        return json!({
+            "setup": false,
+            "icloud_available": icloud,
+            "default_folder": desktop::default_folder(),
+            "default_has_vault": desktop::folder_has_vault(&desktop::default_folder()),
+        });
     };
-    let st = with_vault(desktop::status);
+    let (last_ok, error, pairing, counts) = {
+        let g = rt().0.lock();
+        (g.last_ok, g.error.clone(), g.pairing.is_some(), g.last_counts)
+    };
+    let st = with_vault(|cfg, v| match counts {
+        Some((others, unreadable)) => Ok(desktop::status_with_counts(cfg, v, others, unreadable)),
+        None => desktop::status(cfg, v),
+    });
     let mut out = json!({
         "setup": true,
         "icloud_available": icloud,
@@ -234,6 +242,7 @@ pub fn leave() -> anyhow::Result<()> {
     let mut g = rt().0.lock();
     g.vault = None;
     g.last_ok = None;
+    g.last_counts = None;
     g.error = None;
     Ok(())
 }

@@ -358,6 +358,8 @@ pub struct PassReport {
     pub requests: Vec<String>,
     /// Files that couldn't be read (another vault, a damaged file…).
     pub problems: Vec<String>,
+    /// Meetings other devices hold records for.
+    pub meetings_from_others: usize,
 }
 
 /// One sync pass: export this Mac's meetings, import the other devices'.
@@ -380,7 +382,7 @@ pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassRepor
     ids.sort();
     ids.dedup();
 
-    let mut report = PassReport { problems, ..Default::default() };
+    let mut report = PassReport { problems, meetings_from_others: remote.len(), ..Default::default() };
     for id in ids {
         let known = st.meetings.get(&id).cloned();
         let here_before = store.get_meeting(&id)?.is_some();
@@ -483,22 +485,28 @@ pub struct Status {
     pub unreadable: usize,
 }
 
+/// Reads (and decrypts) every record to count them; [`status_with_counts`] takes counts from the
+/// last [`PassReport`] instead.
 pub fn status(cfg: &Config, vault: &Vault) -> Result<Status> {
     let (recs, problems) = vault.read_records(&cfg.device_id)?;
+    Ok(status_with_counts(cfg, vault, recs.len(), problems.len()))
+}
+
+pub fn status_with_counts(cfg: &Config, vault: &Vault, meetings_from_others: usize, unreadable: usize) -> Status {
     let mut devices: Vec<Device> = vault
         .devices()
         .into_iter()
         .map(|(id, c)| Device { this_mac: id == cfg.device_id, id, name: c.name, kind: c.kind, last_seen: c.last_seen })
         .collect();
     devices.sort_by(|a, b| b.this_mac.cmp(&a.this_mac).then(b.last_seen.cmp(&a.last_seen)));
-    Ok(Status {
+    Status {
         in_icloud: cfg.folder.starts_with(icloud_drive()),
         folder: cfg.folder.clone(),
         device_name: cfg.device_name.clone(),
         devices,
-        meetings_from_others: recs.len(),
-        unreadable: problems.len(),
-    })
+        meetings_from_others,
+        unreadable,
+    }
 }
 
 /// True when `folder` already holds a Milkrice vault (another Mac set it up).
