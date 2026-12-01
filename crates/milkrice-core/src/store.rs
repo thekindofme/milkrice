@@ -162,8 +162,39 @@ fn parse_dt(s: Option<String>) -> Option<DateTime<Utc>> {
     s.and_then(|s| DateTime::parse_from_rfc3339(&s).ok()).map(|d| d.with_timezone(&Utc))
 }
 
+/// Search text is literal: escape LIKE's wildcards (and the escape character itself). The query
+/// must say `ESCAPE '\\'`.
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn valid_folder_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    anyhow::ensure!(!name.is_empty(), "folder name is empty");
+    anyhow::ensure!(name.chars().count() <= 60, "folder name is too long");
+    Ok(name)
+}
+
 impl Store {
+    /// Open the database for the app at startup: migrates the schema and cleans up after a crash.
+    /// Only the process that owns recording may call this; anything else that needs to write
+    /// uses [`Store::open_without_recovery`].
     pub fn open(path: &Path) -> Result<Self> {
+        let store = Self::open_without_recovery(path)?;
+        {
+            let conn = store.conn.lock();
+            // Older builds stored speaker voice prints; never keep biometric data on disk.
+            conn.execute("UPDATE meetings SET clusterer=NULL WHERE clusterer IS NOT NULL", [])?;
+            // A crash or force-quit can leave a meeting marked as recording; nothing is recording now.
+            conn.execute("UPDATE meetings SET status='done', ended_at=COALESCE(ended_at, started_at) WHERE status='recording'", [])?;
+        }
+        Ok(store)
+    }
+
+    /// Open read-write (migrating the schema) without the crash recovery of [`Store::open`].
+    /// For processes that can run next to the app: closing "recording" meetings from here would
+    /// end the app's live meeting in the database while it is still being recorded.
+    pub fn open_without_recovery(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
@@ -187,10 +218,6 @@ impl Store {
         if !has_color {
             conn.execute_batch("ALTER TABLE folders ADD COLUMN color TEXT NOT NULL DEFAULT ''")?;
         }
-        // Older builds stored speaker voice prints; never keep biometric data on disk.
-        conn.execute("UPDATE meetings SET clusterer=NULL WHERE clusterer IS NOT NULL", [])?;
-        // A crash or force-quit can leave a meeting marked as recording; nothing is recording now.
-        conn.execute("UPDATE meetings SET status='done', ended_at=COALESCE(ended_at, started_at) WHERE status='recording'", [])?;
         Ok(Self { conn: Mutex::new(conn), cols: [true; 5] })
     }
 
@@ -330,20 +357,13 @@ impl Store {
     pub fn list_meetings(&self, query: Option<&str>, limit: usize) -> Result<Vec<MeetingSummary>> {
         let c = self.conn.lock();
         let q = query.map(|s| s.trim()).filter(|s| !s.is_empty());
-        let sql = if q.is_some() {
-            "SELECT m.id,m.title,m.created_at,m.duration_ms,m.status,m.attendees,
+        let sql = "SELECT m.id,m.title,m.created_at,m.duration_ms,m.status,m.attendees,
                COALESCE(NULLIF(substr(m.enhanced,1,240),''), substr(m.notes,1,240)) FROM meetings m
-             WHERE m.title LIKE ?1 ESCAPE '\\' OR m.notes LIKE ?1 ESCAPE '\\' OR m.enhanced LIKE ?1 ESCAPE '\\'
+             WHERE ?1 IS NULL OR m.title LIKE ?1 ESCAPE '\\' OR m.notes LIKE ?1 ESCAPE '\\' OR m.enhanced LIKE ?1 ESCAPE '\\'
                OR m.attendees LIKE ?1 ESCAPE '\\'
                OR EXISTS (SELECT 1 FROM segments s WHERE s.meeting_id=m.id AND s.text LIKE ?1 ESCAPE '\\')
-             ORDER BY m.created_at DESC LIMIT ?2"
-        } else {
-            "SELECT m.id,m.title,m.created_at,m.duration_ms,m.status,m.attendees,
-               COALESCE(NULLIF(substr(m.enhanced,1,240),''), substr(m.notes,1,240)) FROM meetings m
-             WHERE ?1 IS NULL OR ?1 IS NOT NULL ORDER BY m.created_at DESC LIMIT ?2"
-        };
-        // Search text is literal: escape LIKE's wildcards (and the escape character itself).
-        let like = q.map(|s| format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+             ORDER BY m.created_at DESC LIMIT ?2";
+        let like = q.map(|s| format!("%{}%", like_escape(s)));
         let mut st = c.prepare(sql)?;
         let rows = st.query_map(params![like, limit as i64], |r| {
             Ok(MeetingSummary {
@@ -357,14 +377,13 @@ impl Store {
                 folders: vec![],
             })
         })?;
-        let mut out: Vec<MeetingSummary> = rows.filter_map(|r| r.ok()).collect();
+        let mut out = rows.collect::<rusqlite::Result<Vec<MeetingSummary>>>()?;
         let mut by: std::collections::HashMap<String, Vec<String>> = Default::default();
         // An older database opened read-only may not have folders yet.
         if let Ok(mut st) = c.prepare("SELECT meeting_id, folder_id FROM meeting_folders") {
-            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                for (m, f) in rows.flatten() {
-                    by.entry(m).or_default().push(f);
-                }
+            for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (m, f) = row?;
+                by.entry(m).or_default().push(f);
             }
         }
         for m in &mut out {
@@ -376,8 +395,8 @@ impl Store {
     /// Resolve a full or prefix id (agents use short 8-char ids).
     pub fn resolve_id(&self, prefix: &str) -> Result<Option<String>> {
         let c = self.conn.lock();
-        let mut st = c.prepare("SELECT id FROM meetings WHERE id LIKE ?1 ORDER BY created_at DESC LIMIT 2")?;
-        let ids: Vec<String> = st.query_map([format!("{prefix}%")], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+        let mut st = c.prepare("SELECT id FROM meetings WHERE id LIKE ?1 ESCAPE '\\' ORDER BY created_at DESC LIMIT 2")?;
+        let ids = st.query_map([format!("{}%", like_escape(prefix))], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         anyhow::ensure!(ids.len() <= 1, "id prefix '{prefix}' is ambiguous");
         Ok(ids.into_iter().next())
     }
@@ -427,7 +446,7 @@ impl Store {
                 text: r.get(5)?,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn update_segment_text(&self, id: i64, text: &str) -> Result<()> {
@@ -462,7 +481,7 @@ impl Store {
                 created_at: parse_dt(r.get(2)?).unwrap_or_else(Utc::now),
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
@@ -531,19 +550,18 @@ impl Store {
         let rows = st.query_map([], |r| {
             Ok(Folder { id: r.get(0)?, name: r.get(1)?, count: r.get::<_, i64>(2)? as usize, color: r.get::<_, String>(3).unwrap_or_default() })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Create a folder, or return the existing one with the same name (ignoring case).
     pub fn create_folder(&self, name: &str) -> Result<Folder> {
-        let name = name.trim();
-        anyhow::ensure!(!name.is_empty(), "folder name is empty");
-        anyhow::ensure!(name.chars().count() <= 60, "folder name is too long");
-        if let Some(f) = self.list_folders()?.into_iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
-            return Ok(f);
+        let name = valid_folder_name(name)?;
+        let mut folders = self.list_folders()?;
+        if let Some(i) = folders.iter().position(|f| f.name.eq_ignore_ascii_case(name)) {
+            return Ok(folders.swap_remove(i));
         }
         // The first colour no folder uses yet (cycling once all are taken).
-        let used: Vec<String> = self.list_folders()?.into_iter().map(|f| f.color).collect();
+        let used: Vec<String> = folders.into_iter().map(|f| f.color).collect();
         let color = FOLDER_COLORS
             .iter()
             .find(|c| !used.iter().any(|u| u == *c))
@@ -558,9 +576,7 @@ impl Store {
     }
 
     pub fn rename_folder(&self, id: &str, name: &str) -> Result<()> {
-        let name = name.trim();
-        anyhow::ensure!(!name.is_empty(), "folder name is empty");
-        anyhow::ensure!(name.chars().count() <= 60, "folder name is too long");
+        let name = valid_folder_name(name)?;
         if self.list_folders()?.iter().any(|f| f.id != id && f.name.eq_ignore_ascii_case(name)) {
             anyhow::bail!("there's already a folder called {name}");
         }
@@ -590,7 +606,7 @@ impl Store {
             return Ok(vec![]);
         };
         let rows = st.query_map([meeting_id], |r| Ok(Folder { id: r.get(0)?, name: r.get(1)?, count: 0, color: r.get::<_, String>(2).unwrap_or_default() }))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn set_meeting_folder(&self, meeting_id: &str, folder_id: &str, on: bool) -> Result<()> {
@@ -623,7 +639,7 @@ impl Store {
                 },
             ))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Folders that auto-collect calendar notes with this series key.
@@ -634,7 +650,7 @@ impl Store {
         let c = self.conn.lock();
         let Ok(mut st) = c.prepare("SELECT folder_id FROM folder_series WHERE series=?1") else { return Ok(vec![]) };
         let rows = st.query_map([series], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn set_series_folder(&self, series: &str, folder_id: &str, on: bool) -> Result<()> {
@@ -939,5 +955,55 @@ mod edge_tests {
         assert_eq!(s.resolve_id("abc-1").unwrap().as_deref(), Some("abc-111"));
         assert!(s.resolve_id("abc").is_err());
         assert_eq!(s.resolve_id("zzz").unwrap(), None);
+        // LIKE wildcards in the prefix are literal.
+        assert_eq!(s.resolve_id("abc-1%").unwrap(), None);
+        assert_eq!(s.resolve_id("abc_111").unwrap(), None);
+        assert_eq!(s.resolve_id("%").unwrap(), None);
+    }
+
+    #[test]
+    fn opening_next_to_the_app_leaves_a_live_recording_alone() {
+        let p = tmp_db();
+        let app = Store::open(&p).unwrap();
+        app.create_meeting(&meeting("live", "Stand-up")).unwrap();
+        app.mark_started("live").unwrap();
+        let other = Store::open_without_recovery(&p).unwrap();
+        let m = other.get_meeting("live").unwrap().unwrap();
+        assert_eq!(m.status, "recording");
+        assert!(m.ended_at.is_none());
+        drop(other);
+        assert_eq!(app.get_meeting("live").unwrap().unwrap().status, "recording");
+        // The app's own next launch is what closes a meeting a crash left open.
+        drop(app);
+        let m = Store::open(&p).unwrap().get_meeting("live").unwrap().unwrap();
+        assert_eq!(m.status, "done");
+        assert_eq!(m.ended_at, m.started_at);
+    }
+
+    #[test]
+    fn open_without_recovery_still_migrates() {
+        let p = v1_db();
+        let s = Store::open_without_recovery(&p).unwrap();
+        let m = s.get_meeting("old1").unwrap().unwrap();
+        assert_eq!(m.status, "recording");
+        assert_eq!(m.enhanced_by, "");
+        s.set_field("old1", "enhanced_by", "claude:haiku").unwrap();
+        assert!(s.create_folder("Clients").is_ok());
+    }
+
+    #[test]
+    fn unreadable_rows_are_an_error_not_a_shorter_result() {
+        let s = Store::open(&tmp_db()).unwrap();
+        s.create_meeting(&meeting("m", "Review")).unwrap();
+        s.add_segment("m", &Segment { id: 0, start_ms: 0, end_ms: 900, source: AudioSource::Mic, speaker: "me".into(), text: "fine".into() }).unwrap();
+        assert_eq!(s.segments("m").unwrap().len(), 1);
+        // SQLite's loose typing lets a damaged row hold text where a number belongs.
+        s.conn
+            .lock()
+            .execute("INSERT INTO segments (meeting_id,start_ms,end_ms,source,speaker,text) VALUES ('m','soon',1,'mic','me','broken')", [])
+            .unwrap();
+        assert!(s.segments("m").is_err());
+        s.conn.lock().execute("UPDATE meetings SET duration_ms='long' WHERE id='m'", []).unwrap();
+        assert!(s.list_meetings(None, 10).is_err());
     }
 }
