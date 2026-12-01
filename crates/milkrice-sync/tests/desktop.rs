@@ -3,11 +3,10 @@
 //! One test function, because it points `MILKRICE_HOME` at a temporary folder.
 use milkrice_core::store::{Meeting, Store};
 use milkrice_sync::{
-    crypto,
     desktop::{self, Pairing},
-    folder::{DeviceCard, Vault},
+    folder::DeviceCard,
     merge::{self, Clock, MeetingState},
-    pair,
+    pairing::Joiner,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -40,26 +39,16 @@ fn mac_and_simulated_iphone() {
 
     // 2. Pair: the Mac shows a QR; the phone answers; both show the same code.
     let mut p = Pairing::start(&mac_vault);
-    assert!(desktop::qr_svg(&p.qr).unwrap().starts_with("<?xml") || desktop::qr_svg(&p.qr).unwrap().contains("<svg"));
+    assert!(desktop::qr_svg(&p.qr).unwrap().contains("<svg"));
     assert!(p.poll().unwrap().is_none());
-    let invite = pair::Invite::parse(&p.qr).unwrap();
-    let phone_secret: [u8; 32] = crypto::random_bytes();
-    let phone_pub = pair::public_key(&phone_secret);
-    let d = pair::derive(&phone_secret, &invite.mac_pub, &invite, &phone_pub).unwrap();
     let card = DeviceCard { name: "Test iPhone".into(), kind: "iphone".into(), last_seen: "2026-11-21T00:00:00Z".into() };
-    let sealed = crypto::box_seal(&d.pair_key, &invite.session, &crypto::random_bytes(), &serde_json::to_vec(&card).unwrap()).unwrap();
-    let req = json!({"v": 1, "pub": crypto::b64(&phone_pub), "card": crypto::b64(&sealed)});
-    std::fs::create_dir_all(mac_vault.pair_dir()).unwrap();
-    std::fs::write(mac_vault.pair_dir().join(format!("{}.req", invite.session_hex())), serde_json::to_vec(&req).unwrap()).unwrap();
+    let phone = Joiner::start(&folder, &p.qr, &card).unwrap();
     let joining = p.poll().unwrap().expect("the Mac sees the phone");
     assert_eq!(joining.name, "Test iPhone");
-    assert_eq!(joining.code, d.code, "both screens show the same 6-digit code");
+    assert_eq!(joining.code, phone.code(), "both screens show the same 6-digit code");
     assert_eq!(p.accept(&mac_vault).unwrap(), "Test iPhone");
-    let resp: pair::Response =
-        serde_json::from_slice(&std::fs::read(mac_vault.pair_dir().join(format!("{}.resp", invite.session_hex()))).unwrap()).unwrap();
-    let (key_id, key) = pair::open_grant(&d, &invite, &resp).unwrap();
-    assert_eq!(key, mac_vault.key, "the phone received the vault key");
-    let phone_vault = Vault { root: folder.clone(), vault_id: invite.vault_id, key_id, key };
+    let phone_vault = phone.poll().unwrap().expect("the phone received the vault key");
+    assert_eq!(phone_vault.key, mac_vault.key);
     phone_vault.write_device("phone", &card).unwrap();
 
     // 3. The phone records a meeting and asks the Mac for notes.
@@ -131,6 +120,33 @@ fn mac_and_simulated_iphone() {
     assert!(st.devices.iter().any(|d| d.kind == "iphone" && d.name == "Test iPhone"));
     let r = desktop::sync_pass(&cfg, &mac_vault, &store).unwrap();
     assert_eq!(r.exported, 0);
+
+    // 7b. The phone edits the Mac's meeting: title, transcript and length reach the Mac.
+    let mut mstate = MeetingState::new();
+    let mut mfields = merge::merge("mac-1", &BTreeMap::new(), &mut mstate, &recs2["mac-1"], &mut clock, wall()).apply;
+    mfields.insert("title".into(), json!("Design sync, part 2"));
+    mfields.insert("transcript".into(), json!([[0, 1500, "Speaker", "Let's ship v2."]]));
+    mfields.insert("duration_ms".into(), json!(1500));
+    let out = merge::merge("mac-1", &mfields, &mut mstate, &recs2["mac-1"], &mut clock, wall());
+    phone_vault.write_record(&out.record).unwrap();
+    let r = desktop::sync_pass(&cfg, &mac_vault, &store).unwrap();
+    assert_eq!(r.imported, vec!["mac-1".to_string()]);
+    let m = store.get_meeting("mac-1").unwrap().unwrap();
+    assert_eq!(m.title, "Design sync, part 2");
+    assert_eq!(m.duration_ms, 1500);
+    let segs = store.segments("mac-1").unwrap();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].text, "Let's ship v2.");
+
+    // 7c. A meeting deleted on the Mac reaches the phone as a tombstone.
+    store
+        .create_meeting(&Meeting { id: "mac-2".into(), title: "Scratch".into(), created_at: now, status: "done".into(), ..Default::default() })
+        .unwrap();
+    desktop::sync_pass(&cfg, &mac_vault, &store).unwrap();
+    store.delete_meeting("mac-2").unwrap();
+    desktop::sync_pass(&cfg, &mac_vault, &store).unwrap();
+    let (recs3, _) = phone_vault.read_records("phone").unwrap();
+    assert_eq!(recs3["mac-2"][0].fields["deleted"].v, json!(true));
 
     // 8. A deletion on the phone reaches the Mac.
     fields.insert("deleted".into(), json!(true));

@@ -223,9 +223,10 @@ proptest! {
         prop_assert_eq!(&d.state, &state_after);
     }
 
-    /// Two devices syncing in either order end in the same place (state-based merge commutes).
+    /// Two devices that edited before syncing converge whichever syncs first, and keep every
+    /// field either device set. (The winners can differ: edits are stamped when a device syncs.)
     #[test]
-    fn sync_order_between_two_devices_does_not_matter(
+    fn either_sync_order_converges_and_keeps_every_field(
         a_edits in prop::collection::vec((0..4usize, any::<u8>()), 1..6),
         b_edits in prop::collection::vec((0..4usize, any::<u8>()), 1..6),
         a_first in any::<bool>(),
@@ -236,14 +237,14 @@ proptest! {
             for (f, v) in &b_edits { w.run(&Op::Edit { dev: 1, field: *f, value: *v }); }
             if a_first { w.sync(0, None); w.sync(1, None); } else { w.sync(1, None); w.sync(0, None); }
             w.settle();
-            w.devs[0].local.clone()
+            (w.devs[0].local.clone(), w.devs[1].local.clone())
         };
-        let x = play(a_first);
-        let y = play(!a_first);
-        // Different orders may pick different winners (stamps differ), but each order converges
-        // and both outcomes keep every field either device set.
-        for k in x.keys().chain(y.keys()) {
-            prop_assert!(x.contains_key(k) && y.contains_key(k));
+        let (x0, x1) = play(a_first);
+        let (y0, y1) = play(!a_first);
+        prop_assert_eq!(&x0, &x1, "one order doesn't converge");
+        prop_assert_eq!(&y0, &y1, "the other order doesn't converge");
+        for k in x0.keys().chain(y0.keys()) {
+            prop_assert!(x0.contains_key(k) && y0.contains_key(k));
         }
     }
 
