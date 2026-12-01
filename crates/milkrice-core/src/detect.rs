@@ -33,7 +33,7 @@ pub fn meeting_app_capturing_input() -> Option<Option<String>> {
 }
 
 /// Meeting app name for a process bundle id, including helper processes ("<app id>.<helper>").
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only called from macOS code"))]
 fn meeting_app_for_process(bundle_id: &str) -> Option<&'static str> {
     meeting_app_name(bundle_id).or_else(|| {
         let (parent, _) = bundle_id.rsplit_once('.')?;

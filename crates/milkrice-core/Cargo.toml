@@ -43,3 +43,6 @@ block2 = "0.6"
 [[bin]]
 name = "milkrice-cli"
 path = "src/bin/milkrice-cli.rs"
+
+[lints]
+workspace = true
