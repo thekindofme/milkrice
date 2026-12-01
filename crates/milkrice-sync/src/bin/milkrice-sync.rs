@@ -57,7 +57,7 @@ fn pair_cmd(timeout_secs: u64) -> Result<()> {
 }
 
 fn provider() -> Option<(llm::Provider, String)> {
-    let store = Store::open(&paths::db_path()).ok()?;
+    let store = Store::open_without_recovery(&paths::db_path()).ok()?;
     let s: Value = serde_json::from_str(&store.get_setting("settings")?).ok()?;
     let p: llm::Provider = serde_json::from_value(s.get("provider")?.clone()).ok()?;
     Some((p, s.get("provider_model").and_then(|m| m.as_str()).unwrap_or("").to_string()))
@@ -76,11 +76,7 @@ fn write_notes(store: &Store, id: &str) -> Result<String> {
     }
     let (sys, prompt) = llm::enhance_prompt(&m, &segs);
     let out = llm::complete(p, &model, &sys, &prompt)?;
-    let by = match p {
-        llm::Provider::Claude => format!("claude:{}", if model.is_empty() { "haiku" } else { &model }),
-        llm::Provider::Codex => format!("codex:{}", if model.is_empty() { llm::codex_default_model() } else { model.clone() }),
-        llm::Provider::Ollama => format!("ollama:{model}"),
-    };
+    let by = llm::provenance(p, &model);
     store.set_field(id, "enhanced", &out)?;
     store.set_field(id, "enhanced_by", &by)?;
     store.set_field(id, "enhanced_edited", "0")?;
@@ -90,7 +86,8 @@ fn write_notes(store: &Store, id: &str) -> Result<String> {
 fn run(serve: bool, every: u64) -> Result<()> {
     let cfg = desktop::config()?;
     let vault = desktop::open_vault(&cfg)?;
-    let store = Store::open(&paths::db_path())?;
+    // The app may be recording right now; only it may close "recording" meetings.
+    let store = Store::open_without_recovery(&paths::db_path())?;
     loop {
         let r = desktop::sync_pass(&cfg, &vault, &store)?;
         let stamp = Utc::now().format("%H:%M:%S");

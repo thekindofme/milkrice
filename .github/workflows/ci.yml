@@ -9,20 +9,62 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  # Fast, no compile: finishes in under a minute and catches most slop.
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repo checks
+        run: python3 scripts/checks/repo_checks.py
+      - name: JavaScript syntax
+        run: git ls-files -z '*.js' | xargs -0 -n1 node --check
+      - name: Shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck --severity=warning
+      - name: Python syntax
+        run: git ls-files -z '*.py' | xargs -0 python3 -m py_compile
+
+  # The engine and sync crates on Linux: cheap runners, and the same build cloud agents use.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ALSA headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      # dead_code is left to the macOS job: on Linux, code whose only callers are
+      # macOS-only looks unused.
+      - name: Clippy (core, sync)
+        run: cargo clippy -p milkrice-core -p milkrice-sync --all-targets --all-features -- -D warnings -A dead_code
+      - name: Test (core, sync)
+        run: cargo test -p milkrice-core -p milkrice-sync --all-features
+      - name: Test (sync without the desktop feature)
+        run: cargo test -p milkrice-sync
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+      - name: Unused dependencies
+        run: cargo machete
+
+  # The whole workspace where it ships. Warnings fail the build.
+  macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # `cargo fmt --check` is intentionally not run yet: the tree isn't rustfmt-clean.
+      # `cargo fmt --check` is not run yet: the tree isn't rustfmt-clean, and formatting it
+      # now would conflict with every open pull request. Format once they land, then add it.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace

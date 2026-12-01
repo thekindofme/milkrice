@@ -74,7 +74,7 @@ pub struct Session {
     paused: Arc<AtomicBool>,
     elapsed: Arc<AtomicU64>,
     segmenter: Option<JoinHandle<()>>,
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, reason = "a one-off join handle type; an alias would only move it")]
     worker: Option<JoinHandle<(SpeakerClusterer, Vec<(String, String)>)>>,
     started: Instant,
     pub system_active: bool,
@@ -98,7 +98,7 @@ impl Captures {
         self.mic.is_some() as usize + self.system.is_some() as usize + self.other.len()
     }
     fn take_all(&mut self) -> Vec<CaptureHandle> {
-        let mut v: Vec<CaptureHandle> = self.other.drain(..).collect();
+        let mut v = std::mem::take(&mut self.other);
         v.extend(self.mic.take());
         v.extend(self.system.take());
         v
@@ -265,7 +265,7 @@ impl Session {
         Self::run_pipeline(cfg, frame_rx, captures, Default::default(), None, true, engine, embedder, sink)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "internal worker entry point; every argument is a distinct handle")]
     fn run_pipeline(
         cfg: SessionConfig,
         frame_rx: Receiver<AudioFrame>,
@@ -821,7 +821,7 @@ mod tests {
         const LONG_REMOTE: &str = "Yeah so I think that's right in principle, but honestly we should ship the beta \
             on Friday after QA signs off and then see what the numbers look like next week";
         // (name, system lines, mic line, expected echo)
-        #[allow(clippy::type_complexity)]
+        #[allow(clippy::type_complexity, reason = "a literal table of test cases")]
         let cases: &[(&str, &[(u64, u64, &str)], (u64, u64, &str), bool)] = &[
             (
                 "true echo of a long remote line",

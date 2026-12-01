@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -49,8 +50,17 @@ pub fn sync_dir() -> PathBuf {
     d
 }
 
-fn load<T: for<'a> Deserialize<'a> + Default>(name: &str) -> T {
-    std::fs::read(sync_dir().join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// A missing file is the default. An unreadable one is an error: syncing on from empty state
+/// would stamp every local value as a new edit and overwrite newer edits from other devices.
+fn load<T: for<'a> Deserialize<'a> + Default>(name: &str) -> Result<T> {
+    let p = sync_dir().join(name);
+    let b = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e).with_context(|| format!("couldn't read {}", p.display())),
+    };
+    serde_json::from_slice(&b)
+        .with_context(|| format!("{} is damaged, so sync is paused rather than overwriting edits from other devices", p.display()))
 }
 
 fn save<T: Serialize>(name: &str, v: &T) -> Result<()> {
@@ -72,23 +82,24 @@ pub fn config() -> Result<Config> {
 pub const KEYCHAIN_SERVICE: &str = "Milkrice Sync";
 
 fn store_key(vault_id: &str, key: &Key) -> Result<()> {
+    let hex_key = Zeroizing::new(hex::encode(key));
     if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
-        return Ok(std::fs::write(path, hex::encode(key))?); // tests only
+        return Ok(std::fs::write(path, hex_key.as_bytes())?); // tests only
     }
     #[cfg(target_os = "macos")]
     {
-        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, vault_id, hex::encode(key).as_bytes())
+        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, vault_id, hex_key.as_bytes())
             .context("couldn't save the sync key to the keychain")
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (vault_id, key);
+        let _ = (vault_id, hex_key);
         bail!("the keychain is only available on macOS; set MILKRICE_SYNC_KEYFILE")
     }
 }
 
 fn load_key(vault_id: &str) -> Result<Key> {
-    let hex_key = if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
+    let hex_key = Zeroizing::new(if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
         std::fs::read_to_string(path)?.into_bytes()
     } else {
         #[cfg(target_os = "macos")]
@@ -101,18 +112,28 @@ fn load_key(vault_id: &str) -> Result<Key> {
             let _ = vault_id;
             bail!("the keychain is only available on macOS; set MILKRICE_SYNC_KEYFILE")
         }
-    };
-    hex::decode(String::from_utf8(hex_key)?.trim())?.try_into().ok().context("bad key in keychain")
+    });
+    let key = Zeroizing::new(hex::decode(std::str::from_utf8(&hex_key)?.trim())?);
+    key.as_slice().try_into().ok().context("bad key in keychain")
 }
 
-fn delete_key(vault_id: &str) {
+fn delete_key(vault_id: &str) -> Result<()> {
     if std::env::var("MILKRICE_SYNC_KEYFILE").is_ok() {
-        return;
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
-    let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, vault_id);
+    {
+        // errSecItemNotFound: the key is already gone, which is the goal.
+        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+        if let Err(e) = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, vault_id) {
+            if e.code() != ERR_SEC_ITEM_NOT_FOUND {
+                return Err(e).context("couldn't remove the sync key from the keychain");
+            }
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = vault_id;
+    Ok(())
 }
 
 pub fn open_vault(cfg: &Config) -> Result<Vault> {
@@ -176,10 +197,16 @@ pub fn init(folder: Option<PathBuf>) -> Result<Config> {
 /// and the vault folder is left for the other devices.
 pub fn leave() -> Result<()> {
     let cfg = config()?;
-    delete_key(&cfg.vault_id);
+    delete_key(&cfg.vault_id)?;
+    // Only the device list shows the card; the folder may be offline or already gone.
     let _ = std::fs::remove_file(cfg.folder.join("devices").join(format!("{}.dev", cfg.device_id)));
-    for f in ["config.json", "state.json"] {
-        let _ = std::fs::remove_file(sync_dir().join(f));
+    // config.json last, so a failure leaves sync set up and leaving can be retried.
+    for f in ["state.json", "config.json"] {
+        if let Err(e) = std::fs::remove_file(sync_dir().join(f)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e).with_context(|| format!("couldn't remove {}", sync_dir().join(f).display()));
+            }
+        }
     }
     Ok(())
 }
@@ -331,13 +358,17 @@ pub struct PassReport {
     pub requests: Vec<String>,
     /// Files that couldn't be read (another vault, a damaged file…).
     pub problems: Vec<String>,
+    /// Meetings other devices hold records for.
+    pub meetings_from_others: usize,
 }
 
 /// One sync pass: export this Mac's meetings, import the other devices'.
 pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassReport> {
-    let mut st: SyncState = load("state.json");
-    if st.clock.device.is_empty() {
-        st.clock = Clock::new(&cfg.device_id);
+    let mut st: SyncState = load("state.json")?;
+    if st.clock.device != cfg.device_id {
+        // Never set up, or left over from an earlier setup: the old clock would keep writing
+        // records under the old device id, and the old field state belongs to that setup.
+        st = SyncState { clock: Clock::new(&cfg.device_id), ..Default::default() };
     }
     let (remote, problems) = vault.read_records(&cfg.device_id)?;
     let mut ids: Vec<String> = store
@@ -351,7 +382,7 @@ pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassRepor
     ids.sort();
     ids.dedup();
 
-    let mut report = PassReport { problems, ..Default::default() };
+    let mut report = PassReport { problems, meetings_from_others: remote.len(), ..Default::default() };
     for id in ids {
         let known = st.meetings.get(&id).cloned();
         let here_before = store.get_meeting(&id)?.is_some();
@@ -424,7 +455,8 @@ fn merged_view(own: &Record, remotes: &[Record], state: &MeetingState) -> Record
 
 /// Meetings first recorded on an iPhone.
 pub fn iphone_meetings() -> std::collections::BTreeSet<String> {
-    let st: SyncState = load("state.json");
+    // Only labels meetings in the list; a damaged file is reported by the next sync pass.
+    let st: SyncState = load("state.json").unwrap_or_default();
     st.origins
         .iter()
         .filter(|(id, o)| *o == "iphone" || (o.is_empty() && st.modes.get(*id).map(|m| m != "mac").unwrap_or(false)))
@@ -453,22 +485,28 @@ pub struct Status {
     pub unreadable: usize,
 }
 
+/// Reads (and decrypts) every record to count them; [`status_with_counts`] takes counts from the
+/// last [`PassReport`] instead.
 pub fn status(cfg: &Config, vault: &Vault) -> Result<Status> {
     let (recs, problems) = vault.read_records(&cfg.device_id)?;
+    Ok(status_with_counts(cfg, vault, recs.len(), problems.len()))
+}
+
+pub fn status_with_counts(cfg: &Config, vault: &Vault, meetings_from_others: usize, unreadable: usize) -> Status {
     let mut devices: Vec<Device> = vault
         .devices()
         .into_iter()
         .map(|(id, c)| Device { this_mac: id == cfg.device_id, id, name: c.name, kind: c.kind, last_seen: c.last_seen })
         .collect();
     devices.sort_by(|a, b| b.this_mac.cmp(&a.this_mac).then(b.last_seen.cmp(&a.last_seen)));
-    Ok(Status {
+    Status {
         in_icloud: cfg.folder.starts_with(icloud_drive()),
         folder: cfg.folder.clone(),
         device_name: cfg.device_name.clone(),
         devices,
-        meetings_from_others: recs.len(),
-        unreadable: problems.len(),
-    })
+        meetings_from_others,
+        unreadable,
+    }
 }
 
 /// True when `folder` already holds a Milkrice vault (another Mac set it up).

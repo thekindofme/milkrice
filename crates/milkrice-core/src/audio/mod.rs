@@ -1,4 +1,4 @@
-//! Audio capture. OWNER: audio worker.
+//! Audio capture.
 //! Mic via cpal. System audio (everyone else on the call) via a Core Audio process tap on
 //! macOS, which also hears iPhone/FaceTime calls; ScreenCaptureKit is the fallback.
 //! Every frame sent downstream is 16 kHz mono f32 (see `crate::SAMPLE_RATE`).

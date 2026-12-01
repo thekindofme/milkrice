@@ -64,7 +64,7 @@ impl Handler {
 
         // Bytes -> f32 (ScreenCaptureKit delivers 32-bit float PCM).
         let to_f32 = |b: &[u8]| -> Vec<f32> {
-            b.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect()
+            b.as_chunks::<4>().0.iter().map(|c| f32::from_ne_bytes(*c)).collect()
         };
         let n = list.num_buffers();
         if n == 0 {

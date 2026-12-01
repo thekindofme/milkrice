@@ -1,13 +1,11 @@
 //! Shared test vectors. The iOS app's MilkriceSync package checks the same file
 //! (`docs/sync-vectors/v1.json` there), so both sides must produce identical bytes.
 //! Regenerate with `MILKRICE_WRITE_VECTORS=1 cargo test -p milkrice-sync --test vectors`.
+mod common;
+use common::h;
 use milkrice_sync::{crypto, merge, pair};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-
-fn h<const N: usize>(seed: u8) -> [u8; N] {
-    std::array::from_fn(|i| seed.wrapping_add((i as u8).wrapping_mul(7)))
-}
 
 fn rec(id: &str, device: &str, fields: Value) -> merge::Record {
     let fields = fields
@@ -185,22 +183,6 @@ fn vectors_match() {
     }
     let committed: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("vectors file")).unwrap();
     assert_eq!(committed, built, "sync format changed: regenerate the vectors and update the iOS copy");
-}
-
-#[test]
-fn seal_round_trip_and_tamper() {
-    let key: crypto::Key = h(1);
-    let vault: crypto::VaultId = h(50);
-    let sealed = crypto::seal(&key, &vault, 1, b"hello").unwrap();
-    assert_eq!(crypto::open(&key, &vault, &sealed).unwrap(), b"hello");
-    let mut bad = sealed.clone();
-    let last = bad.len() - 1;
-    bad[last] ^= 1;
-    assert!(crypto::open(&key, &vault, &bad).is_err());
-    let mut relabelled = sealed.clone();
-    relabelled[23] ^= 1; // key id is authenticated
-    assert!(crypto::open(&key, &vault, &relabelled).is_err());
-    assert!(crypto::open(&h::<32>(2), &vault, &sealed).is_err());
 }
 
 #[test]

@@ -444,7 +444,6 @@ fn dev_main(args: Vec<String>) -> Result<()> {
 }
 
 /// Debug helper: cosine matrix of speaker embeddings for a list of WAVs.
-#[allow(dead_code)]
 pub fn embed_matrix(files: &[String]) -> Result<()> {
     let cancel = AtomicBool::new(false);
     let path = std::env::var("SPK").map(std::path::PathBuf::from).unwrap_or(models::ensure_speaker_model(&cancel, |_, _| {})?);

@@ -1,5 +1,5 @@
 //! Local calendar access via EventKit (reads every account synced into macOS Calendar —
-//! iCloud, Google, Exchange — with no network or sign-in). OWNER: calendar worker.
+//! iCloud, Google, Exchange — with no network or sign-in).
 use crate::types::CalEvent;
 use anyhow::Result;
 use chrono::{DateTime, Utc};

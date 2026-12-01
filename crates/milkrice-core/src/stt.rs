@@ -34,15 +34,8 @@ impl Transcriber {
                 transcribe_rs::onnx::moonshine::StreamingModel::load(&path, 0, &Quantization::default())
                     .map_err(map)?,
             ),
-            Engine::SenseVoice => Box::new(
-                transcribe_rs::onnx::sense_voice::SenseVoiceModel::load(&path, &Quantization::Int8)
-                    .map_err(map)?,
-            ),
             Engine::Canary => Box::new(
                 transcribe_rs::onnx::canary::CanaryModel::load(&path, &Quantization::Int8).map_err(map)?,
-            ),
-            Engine::Cohere => Box::new(
-                transcribe_rs::onnx::cohere::CohereModel::load(&path, &Quantization::Int8).map_err(map)?,
             ),
             Engine::Whisper => {
                 Box::new(transcribe_rs::whisper_cpp::WhisperEngine::load(&path).map_err(map)?)
@@ -59,7 +52,7 @@ impl Transcriber {
     /// Transcribe 16 kHz mono samples to text.
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
         let opts = TranscribeOptions { language: self.language.clone(), ..Default::default() };
-        let r = self.engine.transcribe(samples, &opts).map_err(|e| anyhow!("{e}"))?;
+        let r = self.engine.transcribe(samples, &opts).map_err(|e| anyhow!("transcribing with {}: {e}", self.model_id))?;
         Ok(clean_text(&r.text))
     }
 }
@@ -73,4 +66,18 @@ fn clean_text(t: &str) -> String {
         return String::new();
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_text;
+
+    #[test]
+    fn cleans_whitespace_and_silence_hallucinations() {
+        assert_eq!(clean_text("  hello \n  there\t"), "hello there");
+        assert_eq!(clean_text(" [BLANK_AUDIO] "), "");
+        assert_eq!(clean_text("Thanks for watching!"), "");
+        assert_eq!(clean_text("thanks for watching! See you"), "thanks for watching! See you");
+        assert_eq!(clean_text(""), "");
+    }
 }

@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 /// The skill, embedded so the CLI can install it without the app's resources.
 pub const SKILL_MD: &str = include_str!("../../../skills/milkrice/SKILL.md");
 /// Name of the MCP server in every agent's config.
-pub const SERVER: &str = "milkrice";
+const SERVER: &str = "milkrice";
 /// Lists which targets installed a shared skill folder, so uninstalling one keeps it for the rest.
 const OWNERS_FILE: &str = ".installed-by";
 const BREW_INSTALL: &str = "brew install --cask thekindofme/tap/milkrice";
@@ -132,7 +132,8 @@ impl Env {
     }
 
     /// Everything under `home`, nothing from the real system. For tests.
-    pub fn sandbox(home: &Path) -> Env {
+    #[cfg(test)]
+    fn sandbox(home: &Path) -> Env {
         Env {
             home: home.to_path_buf(),
             claude_dir: home.join(".claude"),
@@ -189,14 +190,16 @@ pub enum CliSource {
     App,
 }
 
+/// The `milkrice` command Homebrew linked, if the cask is installed.
+fn brew_link(env: &Env) -> Option<PathBuf> {
+    env.brew_bins.iter().map(|d| d.join("milkrice")).find(|p| p.is_file())
+}
+
 /// The most stable absolute path to run Milkrice by, in order: the Homebrew link, the
 /// `~/.local/bin` link, then the binary inside the app bundle (which breaks if the app moves).
 pub fn resolve_command(env: &Env) -> Option<(PathBuf, CliSource)> {
-    for dir in &env.brew_bins {
-        let p = dir.join("milkrice");
-        if p.is_file() {
-            return Some((p, CliSource::Homebrew));
-        }
+    if let Some(p) = brew_link(env) {
+        return Some((p, CliSource::Homebrew));
     }
     let local = env.local_bin().join("milkrice");
     if local.is_file() {
@@ -224,7 +227,7 @@ fn on_login_path(env: &Env, dir: &Path) -> Option<bool> {
 }
 
 /// Advice when the command's folder isn't on the user's PATH (None when it is, or unknown).
-pub fn path_hint(env: &Env) -> Option<String> {
+fn path_hint(env: &Env) -> Option<String> {
     let (cmd, src) = resolve_command(env)?;
     if src == CliSource::App {
         return None;
@@ -243,7 +246,7 @@ pub fn path_hint(env: &Env) -> Option<String> {
 /// Put `milkrice` on PATH: nothing to do when Homebrew linked it, otherwise symlink
 /// `~/.local/bin/milkrice` to the bundled milkrice-cli.
 fn ensure_cli(env: &Env, log: &mut Log) -> Result<()> {
-    if let Some(p) = env.brew_bins.iter().map(|d| d.join("milkrice")).find(|p| p.is_file()) {
+    if let Some(p) = brew_link(env) {
         log.same(format!("`milkrice` is on PATH via Homebrew ({})", p.display()));
         return Ok(());
     }
@@ -286,7 +289,7 @@ fn remove_cli(env: &Env, log: &mut Log) -> Result<()> {
         Err(_) if link.exists() => log.warn(format!("{} isn't a link Milkrice made; left it alone", env.show(&link))),
         Err(_) => log.same(format!("{} isn't installed", env.show(&link))),
     }
-    if let Some(p) = env.brew_bins.iter().map(|d| d.join("milkrice")).find(|p| p.is_file()) {
+    if let Some(p) = brew_link(env) {
         log.same(format!("{} belongs to Homebrew; remove it with `brew uninstall --cask milkrice`", p.display()));
     }
     Ok(())
@@ -398,8 +401,7 @@ impl JsonConfig<'_> {
     }
 
     fn set(&self, env: &Env, entry: Value, log: &mut Log) -> Result<()> {
-        let existing = read_json(self.file)?;
-        let mut root = existing.clone().unwrap_or_else(|| json!({}));
+        let mut root = read_json(self.file)?.unwrap_or_else(|| json!({}));
         if json_servers(&root, self.keys).and_then(|m| m.get(SERVER)) == Some(&entry) {
             log.same(format!("MCP server already registered in {}", env.show(self.file)));
             return Ok(());
@@ -577,7 +579,7 @@ fn codex_remove(env: &Env, name: &str, only_if: impl Fn(&str) -> bool, log: &mut
 // ------------------------------------------------------------------ Claude Code
 
 /// The Milkrice Claude Code plugin's id (e.g. "milkrice@milkrice") if it's installed and enabled.
-pub fn claude_plugin(env: &Env) -> Option<String> {
+fn claude_plugin(env: &Env) -> Option<String> {
     let installed = read_json(&env.claude_dir.join("plugins/installed_plugins.json")).ok()??;
     let id = installed.get("plugins")?.as_object()?.keys().find(|k| k.starts_with("milkrice@"))?.clone();
     let settings = read_json(&env.claude_dir.join("settings.json")).ok().flatten();

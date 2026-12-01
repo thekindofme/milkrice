@@ -9,7 +9,7 @@ use milkrice_sync::folder::Vault;
 use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -18,9 +18,12 @@ const EVERY: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Rt {
     /// The open vault, keyed by vault id (opening reads the key from the keychain).
-    vault: Option<(String, Vault)>,
+    vault: Option<(String, Arc<Vault>)>,
     pairing: Option<Pairing>,
     last_ok: Option<DateTime<Utc>>,
+    /// Meetings from other devices and unreadable files, as of the last pass, so status doesn't
+    /// decrypt every record again.
+    last_counts: Option<(usize, usize)>,
     error: Option<String>,
     /// Meetings whose notes are being written for an iPhone right now.
     writing: HashSet<String>,
@@ -73,7 +76,7 @@ fn with_vault<T>(f: impl FnOnce(&desktop::Config, &Vault) -> anyhow::Result<T>) 
     let v = match cached {
         Some(v) => v,
         None => {
-            let v = desktop::open_vault(&cfg)?;
+            let v = Arc::new(desktop::open_vault(&cfg)?);
             rt().0.lock().vault = Some((cfg.vault_id.clone(), v.clone()));
             v
         }
@@ -90,6 +93,7 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
         let changed = g.error.is_some() || g.last_ok.is_none();
         g.error = None;
         g.last_ok = Some(Utc::now());
+        g.last_counts = Some((r.meetings_from_others, r.problems.len()));
         changed
     };
     if first_ok || !r.imported.is_empty() {
@@ -116,7 +120,13 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
         let app = app.clone();
         std::thread::spawn(move || {
             log::info!("sync: an iPhone asked for notes on {id}");
-            let res = crate::recorder::after_meeting(&app, &id);
+            let before = notes_of(&app, &id);
+            let mut res = crate::recorder::after_meeting(&app, &id);
+            if res.is_ok() && notes_of(&app, &id) == before {
+                // Unchanged notes (none are written for an empty transcript) leave the request
+                // pending, so every pass would ask again.
+                res = Err(anyhow::anyhow!("no notes came out; is the transcript empty?"));
+            }
             let mut g = rt().0.lock();
             g.writing.remove(&id);
             if let Err(e) = res {
@@ -133,20 +143,30 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A failed read counts as "no notes": at worst one request isn't retried until relaunch.
+fn notes_of(app: &AppHandle, id: &str) -> Option<String> {
+    let state = app.state::<AppState>();
+    state.store.get_meeting(id).ok().flatten().map(|m| m.enhanced)
+}
+
 pub fn status() -> Value {
     let icloud = desktop::icloud_drive().exists();
-    let base = json!({
-        "setup": false,
-        "icloud_available": icloud,
-        "default_folder": desktop::default_folder(),
-        "default_has_vault": desktop::folder_has_vault(&desktop::default_folder()),
-    });
-    let Ok(cfg) = desktop::config() else { return base };
-    let (last_ok, error, pairing) = {
-        let g = rt().0.lock();
-        (g.last_ok, g.error.clone(), g.pairing.is_some())
+    let Ok(cfg) = desktop::config() else {
+        return json!({
+            "setup": false,
+            "icloud_available": icloud,
+            "default_folder": desktop::default_folder(),
+            "default_has_vault": desktop::folder_has_vault(&desktop::default_folder()),
+        });
     };
-    let st = with_vault(desktop::status);
+    let (last_ok, error, pairing, counts) = {
+        let g = rt().0.lock();
+        (g.last_ok, g.error.clone(), g.pairing.is_some(), g.last_counts)
+    };
+    let st = with_vault(|cfg, v| match counts {
+        Some((others, unreadable)) => Ok(desktop::status_with_counts(cfg, v, others, unreadable)),
+        None => desktop::status(cfg, v),
+    });
     let mut out = json!({
         "setup": true,
         "icloud_available": icloud,
@@ -169,15 +189,7 @@ pub fn status() -> Value {
 }
 
 pub fn setup(folder: Option<String>) -> anyhow::Result<Value> {
-    let folder = folder.map(std::path::PathBuf::from);
-    let target = folder.clone().unwrap_or_else(desktop::default_folder);
-    if desktop::folder_has_vault(&target) {
-        anyhow::bail!(
-            "{} already holds a Milkrice vault, probably from another Mac. Choose an empty folder, or delete that folder first if nothing else uses it.",
-            target.display()
-        );
-    }
-    desktop::init(folder)?;
+    desktop::init(folder.map(std::path::PathBuf::from))?;
     wake();
     Ok(status())
 }
@@ -222,6 +234,7 @@ pub fn leave() -> anyhow::Result<()> {
     let mut g = rt().0.lock();
     g.vault = None;
     g.last_ok = None;
+    g.last_counts = None;
     g.error = None;
     Ok(())
 }

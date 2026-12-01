@@ -6,7 +6,7 @@ Thanks for helping. Milkrice is a Rust + Tauri v2 macOS app: the engine lives in
 
 - macOS 14.2 or later on Apple Silicon (audio capture uses ScreenCaptureKit and EventKit, so the app is macOS-only)
 - Rust (stable) via [rustup](https://rustup.rs)
-- Tauri CLI: `cargo install tauri-cli --version "^2" --locked`
+- Tauri CLI: `cargo install tauri-cli --version "~2.11" --locked` (the version the release build uses)
 - cmake (`brew install cmake`), needed to build whisper.cpp
 
 ## Build and run
@@ -18,10 +18,10 @@ open target/release/bundle/macos/Milkrice.app
 
 To try a build day to day, install it instead: `scripts/install-dev.sh` builds this checkout as **Milkrice Dev** in `~/Applications`, separate from the released Milkrice in `/Applications`, so you always know which one you opened (Settings shows "Dev build" and the commit, and `milkrice.log` records the build at every launch). Both use the same data folder, so run one at a time. Fixes only reach the released app once they're merged and released.
 
-The script runs `cargo tauri build --bundles app`. macOS ties privacy grants (microphone, calendars, screen and system audio) to the app's code signature, so an ad-hoc build asks again after every rebuild. To avoid that, create a self-signed code-signing certificate in Keychain Access and put its name in `src-tauri/tauri.local.conf.json` (git-ignored):
+The script runs `cargo tauri build --bundles app` with updater artifacts turned off, so it needs no signing keys. macOS ties privacy grants (microphone, calendars, screen and system audio) to the app's code signature, so an ad-hoc build asks again after every rebuild. To avoid that, create a self-signed code-signing certificate in Keychain Access and put its name in `src-tauri/tauri.local.conf.json` (git-ignored). The script uses that file instead of its built-in config when it exists, so keep `createUpdaterArtifacts` off in it:
 
 ```json
-{"bundle": {"macOS": {"signingIdentity": "My Dev Cert"}}}
+{"bundle": {"createUpdaterArtifacts": false, "macOS": {"signingIdentity": "My Dev Cert"}}}
 ```
 
 Release builds are described in [docs/RELEASING.md](docs/RELEASING.md).

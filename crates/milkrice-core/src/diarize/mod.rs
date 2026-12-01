@@ -1,11 +1,17 @@
 //! Speaker recognition for the System (remote participants) stream: a speaker-embedding
-//! ONNX model plus online cosine clustering. OWNER: diarize worker.
+//! ONNX model plus online cosine clustering.
 use anyhow::{anyhow, bail, Result};
 use ort::{session::Session, value::Tensor};
 use std::path::Path;
 
-pub const EMBED_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
 pub const EMBED_MODEL_FILE: &str = "speaker-wespeaker-resnet34.onnx";
+/// The speaker-embedding model, pinned like the speech models in the catalog.
+pub const EMBED_MODEL: crate::catalog::ModelFile = crate::catalog::ModelFile {
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
+    name: EMBED_MODEL_FILE,
+    size: 26_530_550,
+    sha256: "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012",
+};
 
 pub mod fbank;
 
@@ -107,24 +113,10 @@ impl SpeakerClusterer {
     pub fn new(threshold: f32) -> Self {
         Self { threshold, centroids: vec![], counts: vec![] }
     }
-    /// Returns 0-based speaker index (new index if no centroid is close enough).
-    /// Closest known speaker, without creating a new one (None when nobody is known yet).
-    pub fn nearest(&self, emb: &[f32]) -> Option<usize> {
-        self.centroids
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.len() == emb.len())
-            .map(|(i, c)| (i, cosine(c, emb)))
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i)
-    }
 
-    /// Closest known speaker if at least `min` similar.
-    pub fn nearest_above(&self, emb: &[f32], min: f32) -> Option<usize> {
-        self.nearest(emb).filter(|&i| cosine(&self.centroids[i], emb) >= min)
-    }
-
-    pub fn assign(&mut self, emb: &[f32]) -> usize {
+    /// Closest known speaker and its similarity, without creating a new one (None when nobody
+    /// with an embedding of this size is known yet).
+    fn best(&self, emb: &[f32]) -> Option<(usize, f32)> {
         let mut best: Option<(usize, f32)> = None;
         for (i, c) in self.centroids.iter().enumerate() {
             if c.len() != emb.len() {
@@ -135,7 +127,17 @@ impl SpeakerClusterer {
                 best = Some((i, s));
             }
         }
-        match best {
+        best
+    }
+
+    /// Closest known speaker if at least `min` similar.
+    pub fn nearest_above(&self, emb: &[f32], min: f32) -> Option<usize> {
+        self.best(emb).filter(|&(_, s)| s >= min).map(|(i, _)| i)
+    }
+
+    /// Returns 0-based speaker index (new index if no centroid is close enough).
+    pub fn assign(&mut self, emb: &[f32]) -> usize {
+        match self.best(emb) {
             Some((i, s)) if s >= self.threshold => {
                 let n = self.counts[i] as f32;
                 let c = &mut self.centroids[i];
@@ -154,34 +156,6 @@ impl SpeakerClusterer {
                 self.centroids.len() - 1
             }
         }
-    }
-
-    /// Merge centroid pairs whose similarity is >= `threshold + 0.1`. Returns
-    /// (removed, kept) index pairs; indices above a removed one shift down.
-    pub fn merge_close(&mut self) -> Vec<(usize, usize)> {
-        let mut merged = vec![];
-        let t = self.threshold + 0.1;
-        'outer: loop {
-            for i in 0..self.centroids.len() {
-                for j in i + 1..self.centroids.len() {
-                    if cosine(&self.centroids[i], &self.centroids[j]) >= t {
-                        let (ni, nj) = (self.counts[i] as f32, self.counts[j] as f32);
-                        let cj = self.centroids.remove(j);
-                        let cj_n = self.counts.remove(j);
-                        let ci = &mut self.centroids[i];
-                        for (a, b) in ci.iter_mut().zip(&cj) {
-                            *a = *a * ni + b * nj;
-                        }
-                        l2_normalize(ci);
-                        self.counts[i] += cj_n;
-                        merged.push((j, i));
-                        continue 'outer;
-                    }
-                }
-            }
-            break;
-        }
-        merged
     }
 }
 
@@ -252,7 +226,7 @@ pub fn consolidate(items: &[Labelled], threshold: f32) -> Vec<(String, String)> 
         let to = if to > from { to - 1 } else { to };
         let t = &mut cs[to];
         if t.sum.is_empty() {
-            t.sum = f.sum.clone();
+            t.sum = f.sum;
         } else if f.sum.len() == t.sum.len() {
             for (a, b) in t.sum.iter_mut().zip(&f.sum) {
                 *a += b;
@@ -305,7 +279,7 @@ pub fn consolidate(items: &[Labelled], threshold: f32) -> Vec<(String, String)> 
         break;
     }
     // Resolve chains (a -> b, b -> c  =>  a -> c).
-    let resolved: Vec<(String, String)> = renames
+    renames
         .iter()
         .map(|(f, t)| {
             let mut t = t.clone();
@@ -314,8 +288,7 @@ pub fn consolidate(items: &[Labelled], threshold: f32) -> Vec<(String, String)> 
             }
             (f.clone(), t)
         })
-        .collect();
-    resolved
+        .collect()
 }
 
 #[cfg(test)]
@@ -367,5 +340,61 @@ mod consolidate_tests {
             items.push(it("s2", v(1.0, 0.0), 6.0));
         }
         assert_eq!(consolidate(&items, 0.5), vec![("s2".to_string(), "s1".to_string())]);
+    }
+}
+
+#[cfg(test)]
+mod clusterer_tests {
+    use super::*;
+
+    #[test]
+    fn same_voice_joins_and_a_different_voice_gets_a_new_speaker() {
+        let mut c = SpeakerClusterer::new(DEFAULT_THRESHOLD);
+        assert_eq!(c.nearest_above(&[1.0, 0.0, 0.0], 0.0), None, "nobody known yet");
+        assert_eq!(c.assign(&[1.0, 0.0, 0.0]), 0);
+        assert_eq!(c.assign(&[0.9, 0.1, 0.0]), 0, "close to the first voice");
+        assert_eq!(c.assign(&[0.0, 1.0, 0.0]), 1, "orthogonal voice");
+        assert_eq!(c.assign(&[0.0, 0.0, -3.0]), 2);
+        assert_eq!(c.assign(&[0.1, 2.0, 0.0]), 1, "length doesn't matter, direction does");
+        assert_eq!(c.counts, vec![2, 2, 1]);
+        // Centroids stay unit length and move towards what they absorbed.
+        for cen in &c.centroids {
+            assert!((cen.iter().map(|x| x * x).sum::<f32>().sqrt() - 1.0).abs() < 1e-5);
+        }
+        assert!(c.centroids[0][1] > 0.0 && c.centroids[0][0] > 0.9);
+    }
+
+    #[test]
+    fn nearest_above_never_creates_a_speaker() {
+        let mut c = SpeakerClusterer::new(DEFAULT_THRESHOLD);
+        c.assign(&[1.0, 0.0]);
+        c.assign(&[0.0, 1.0]);
+        assert_eq!(c.nearest_above(&[0.2, 0.9], 0.3), Some(1));
+        assert_eq!(c.nearest_above(&[0.9, 0.2], 0.3), Some(0));
+        assert_eq!(c.nearest_above(&[-1.0, -1.0], 0.3), None, "nobody similar enough");
+        assert_eq!(c.nearest_above(&[0.7, 0.7], 0.99), None);
+        assert_eq!(c.centroids.len(), 2);
+        assert_eq!(c.counts, vec![1, 1]);
+    }
+
+    #[test]
+    fn embeddings_of_another_size_are_never_matched() {
+        let mut c = SpeakerClusterer::new(DEFAULT_THRESHOLD);
+        assert_eq!(c.assign(&[1.0, 0.0]), 0);
+        // A voice print from a different model can't be compared; it becomes its own speaker.
+        assert_eq!(c.nearest_above(&[1.0, 0.0, 0.0], -1.0), None);
+        assert_eq!(c.assign(&[1.0, 0.0, 0.0]), 1);
+        assert_eq!(c.assign(&[1.0, 0.0]), 0);
+        assert_eq!(c.centroids[0].len(), 2);
+        assert_eq!(c.centroids[1].len(), 3);
+    }
+
+    #[test]
+    fn silent_embedding_matches_nobody() {
+        let mut c = SpeakerClusterer::new(DEFAULT_THRESHOLD);
+        c.assign(&[1.0, 0.0]);
+        assert_eq!(cosine(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+        assert_eq!(c.nearest_above(&[0.0, 0.0], 0.1), None);
+        assert_eq!(c.assign(&[0.0, 0.0]), 1);
     }
 }
