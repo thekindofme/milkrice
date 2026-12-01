@@ -23,15 +23,12 @@ pub fn local_path(spec: &ModelSpec) -> PathBuf {
 
 pub fn is_downloaded(spec: &ModelSpec) -> bool {
     let p = local_path(spec);
-    if !spec.files.is_empty() {
-        // Every pinned file present with the right size (hashes were checked at download).
-        return if spec.is_dir() {
-            p.is_dir() && spec.files.iter().all(|f| fs::metadata(p.join(f.name)).map(|m| m.len() == f.size).unwrap_or(false))
-        } else {
-            fs::metadata(&p).map(|m| m.len() == spec.files[0].size).unwrap_or(false)
-        };
+    // Every pinned file present with the right size (hashes were checked at download).
+    if spec.is_dir() {
+        p.is_dir() && spec.files.iter().all(|f| fs::metadata(p.join(f.name)).map(|m| m.len() == f.size).unwrap_or(false))
+    } else {
+        fs::metadata(&p).map(|m| m.len() == spec.files[0].size).unwrap_or(false)
     }
-    false
 }
 
 pub fn statuses() -> Vec<ModelStatus> {
@@ -160,10 +157,7 @@ pub fn download(spec: &ModelSpec, cancel: &AtomicBool, progress: impl FnMut(u64,
     if is_downloaded(spec) {
         return Ok(());
     }
-    if !spec.files.is_empty() {
-        return download_files(spec, cancel, progress);
-    }
-    Err(anyhow!("model {} has no download files", spec.id))
+    download_files(spec, cancel, progress)
 }
 
 pub fn delete(spec: &ModelSpec) -> Result<()> {

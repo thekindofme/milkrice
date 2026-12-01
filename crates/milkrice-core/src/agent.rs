@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-pub fn short(id: &str) -> &str {
+fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
@@ -63,7 +63,7 @@ pub fn parse_since(s: &str) -> Result<DateTime<Utc>> {
     d.and_then(|d| Utc::now().checked_sub_signed(d)).ok_or_else(|| anyhow!("--since '{s}' is out of range"))
 }
 
-pub fn resolve(store: &Store, id: &str) -> Result<Meeting> {
+fn resolve(store: &Store, id: &str) -> Result<Meeting> {
     let full = store.resolve_id(id)?.ok_or_else(|| anyhow!("no meeting with id '{id}' (see: milkrice ls)"))?;
     store.get_meeting(&full)?.ok_or_else(|| anyhow!("meeting vanished"))
 }
@@ -247,7 +247,7 @@ pub fn show(store: &Store, id: &str, sections: &[Section], as_json: bool) -> Res
 }
 
 /// Merged-by-speaker transcript lines: "12:03 Priya: …".
-pub fn transcript_lines(
+fn transcript_lines(
     segs: &[Segment],
     names: &BTreeMap<String, String>,
     from: Option<u64>,

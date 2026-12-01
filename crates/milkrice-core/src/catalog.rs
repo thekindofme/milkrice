@@ -7,9 +7,7 @@ pub enum Engine {
     Parakeet,
     Moonshine,
     MoonshineStreaming,
-    SenseVoice,
     Canary,
-    Cohere,
     Whisper,
 }
 
@@ -62,10 +60,6 @@ impl ModelSpec {
 const EUROPEAN_25: &[&str] = &[
     "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt",
     "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",
-];
-#[allow(dead_code)]
-const COHERE_14: &[&str] = &[
-    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
 ];
 const WHISPER_99: &[&str] = &[
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",

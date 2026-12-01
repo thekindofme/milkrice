@@ -41,12 +41,6 @@ pub struct Utterance {
     pub samples: Vec<f32>,
 }
 
-impl Utterance {
-    pub fn end_ms(&self) -> u64 {
-        self.start_ms + self.samples.len() as u64 * 1000 / SAMPLE_RATE as u64
-    }
-}
-
 pub struct Vad {
     cfg: VadConfig,
     pending: Vec<f32>,
@@ -191,6 +185,10 @@ impl Vad {
 mod tests {
     use super::*;
 
+    fn end_ms(u: &Utterance) -> u64 {
+        u.start_ms + u.samples.len() as u64 * 1000 / SAMPLE_RATE as u64
+    }
+
     fn tone(ms: u64, amp: f32) -> Vec<f32> {
         let n = (ms * 16) as usize;
         (0..n).map(|i| amp * (i as f32 * 0.07).sin()).collect()
@@ -206,7 +204,7 @@ mod tests {
         audio.extend(vec![0.0005; 16_000]);
         let mut us = v.push(&audio);
         us.extend(v.flush());
-        assert_eq!(us.len(), 2, "got {:?}", us.iter().map(|u| (u.start_ms, u.end_ms())).collect::<Vec<_>>());
+        assert_eq!(us.len(), 2, "got {:?}", us.iter().map(|u| (u.start_ms, end_ms(u))).collect::<Vec<_>>());
         assert!(us[0].start_ms >= 700 && us[0].start_ms <= 1000);
     }
 

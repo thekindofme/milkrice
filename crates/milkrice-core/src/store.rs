@@ -27,8 +27,6 @@ pub struct Meeting {
     pub status: String,
     /// speaker key ("me", "s1", ...) -> display name
     pub speakers: BTreeMap<String, String>,
-    /// Saved diarization state so a meeting can be resumed.
-    pub clusterer: Option<serde_json::Value>,
     pub meeting_url: Option<String>,
     /// Who wrote `enhanced`, e.g. "claude:haiku" or "codex:gpt-6-luna".
     #[serde(default)]
@@ -242,8 +240,8 @@ impl Store {
     pub fn create_meeting(&self, m: &Meeting) -> Result<()> {
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO meetings (id,title,created_at,started_at,ended_at,duration_ms,event_id,attendees,notes,enhanced,template,status,speakers,clusterer,meeting_url)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            "INSERT INTO meetings (id,title,created_at,started_at,ended_at,duration_ms,event_id,attendees,notes,enhanced,template,status,speakers,meeting_url)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 m.id,
                 m.title,
@@ -258,7 +256,6 @@ impl Store {
                 m.template,
                 m.status,
                 serde_json::to_string(&m.speakers)?,
-                m.clusterer.as_ref().map(|v| v.to_string()),
                 m.meeting_url,
             ],
         )?;
@@ -278,7 +275,7 @@ impl Store {
             .map(|(col, present)| if present { col.to_string() } else { format!("{} AS {col}", fallback(col)) })
             .collect();
         let sql = format!(
-            "SELECT id,title,created_at,started_at,ended_at,duration_ms,event_id,attendees,notes,enhanced,template,status,speakers,clusterer,meeting_url,{} FROM meetings WHERE id=?1",
+            "SELECT id,title,created_at,started_at,ended_at,duration_ms,event_id,attendees,notes,enhanced,template,status,speakers,meeting_url,{} FROM meetings WHERE id=?1",
             opt.join(",")
         );
         let m = c
@@ -300,15 +297,12 @@ impl Store {
                         template: r.get(10)?,
                         status: r.get(11)?,
                         speakers: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
-                        clusterer: r
-                            .get::<_, Option<String>>(13)?
-                            .and_then(|s| serde_json::from_str(&s).ok()),
-                        meeting_url: r.get(14)?,
-                        enhanced_by: r.get(15)?,
-                        stt_model: r.get(16)?,
-                        export_path: r.get(17)?,
-                        enhanced_edited: r.get::<_, i64>(18)? != 0,
-                        speakers_guessed: serde_json::from_str(&r.get::<_, String>(19)?).unwrap_or_default(),
+                        meeting_url: r.get(13)?,
+                        enhanced_by: r.get(14)?,
+                        stt_model: r.get(15)?,
+                        export_path: r.get(16)?,
+                        enhanced_edited: r.get::<_, i64>(17)? != 0,
+                        speakers_guessed: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
                     })
                 },
             )
@@ -329,7 +323,7 @@ impl Store {
     /// Update a single editable text/json field.
     pub fn set_field(&self, id: &str, field: &str, value: &str) -> Result<()> {
         const ALLOWED: &[&str] =
-            &["title", "notes", "enhanced", "template", "status", "speakers", "attendees", "clusterer", "meeting_url", "enhanced_by", "stt_model", "export_path", "enhanced_edited", "speakers_guessed"];
+            &["title", "notes", "enhanced", "template", "status", "speakers", "attendees", "meeting_url", "enhanced_by", "stt_model", "export_path", "enhanced_edited", "speakers_guessed"];
         anyhow::ensure!(ALLOWED.contains(&field), "field {field} is not editable");
         let c = self.conn.lock();
         c.execute(&format!("UPDATE meetings SET {field}=?1 WHERE id=?2"), params![value, id])?;
@@ -399,11 +393,6 @@ impl Store {
         let ids = st.query_map([format!("{}%", like_escape(prefix))], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         anyhow::ensure!(ids.len() <= 1, "id prefix '{prefix}' is ambiguous");
         Ok(ids.into_iter().next())
-    }
-
-    /// Meetings created at or after `since`, newest first.
-    pub fn meetings_since(&self, since: DateTime<Utc>, limit: usize) -> Result<Vec<MeetingSummary>> {
-        Ok(self.list_meetings(None, 10_000)?.into_iter().filter(|m| m.created_at >= since).take(limit).collect())
     }
 
     pub fn delete_meeting(&self, id: &str) -> Result<()> {
@@ -814,7 +803,8 @@ mod edge_tests {
         assert_eq!((m.enhanced_by.as_str(), m.stt_model.as_str(), m.export_path.as_str()), ("", "", ""));
         assert!(!m.enhanced_edited && m.speakers_guessed.is_empty());
         // Stored voice prints are wiped; a meeting left "recording" by a crash is closed.
-        assert!(m.clusterer.is_none());
+        let prints: i64 = s.conn.lock().query_row("SELECT COUNT(*) FROM meetings WHERE clusterer IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(prints, 0);
         assert_eq!(m.status, "done");
         assert_eq!(m.ended_at, m.started_at);
         // Old data stays usable with the new features.

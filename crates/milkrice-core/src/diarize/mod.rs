@@ -161,34 +161,6 @@ impl SpeakerClusterer {
             }
         }
     }
-
-    /// Merge centroid pairs whose similarity is >= `threshold + 0.1`. Returns
-    /// (removed, kept) index pairs; indices above a removed one shift down.
-    pub fn merge_close(&mut self) -> Vec<(usize, usize)> {
-        let mut merged = vec![];
-        let t = self.threshold + 0.1;
-        'outer: loop {
-            for i in 0..self.centroids.len() {
-                for j in i + 1..self.centroids.len() {
-                    if cosine(&self.centroids[i], &self.centroids[j]) >= t {
-                        let (ni, nj) = (self.counts[i] as f32, self.counts[j] as f32);
-                        let cj = self.centroids.remove(j);
-                        let cj_n = self.counts.remove(j);
-                        let ci = &mut self.centroids[i];
-                        for (a, b) in ci.iter_mut().zip(&cj) {
-                            *a = *a * ni + b * nj;
-                        }
-                        l2_normalize(ci);
-                        self.counts[i] += cj_n;
-                        merged.push((j, i));
-                        continue 'outer;
-                    }
-                }
-            }
-            break;
-        }
-        merged
-    }
 }
 
 /// One system-audio segment as the worker labelled it, kept until the end of the meeting.

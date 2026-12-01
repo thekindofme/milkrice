@@ -34,15 +34,8 @@ impl Transcriber {
                 transcribe_rs::onnx::moonshine::StreamingModel::load(&path, 0, &Quantization::default())
                     .map_err(map)?,
             ),
-            Engine::SenseVoice => Box::new(
-                transcribe_rs::onnx::sense_voice::SenseVoiceModel::load(&path, &Quantization::Int8)
-                    .map_err(map)?,
-            ),
             Engine::Canary => Box::new(
                 transcribe_rs::onnx::canary::CanaryModel::load(&path, &Quantization::Int8).map_err(map)?,
-            ),
-            Engine::Cohere => Box::new(
-                transcribe_rs::onnx::cohere::CohereModel::load(&path, &Quantization::Int8).map_err(map)?,
             ),
             Engine::Whisper => {
                 Box::new(transcribe_rs::whisper_cpp::WhisperEngine::load(&path).map_err(map)?)

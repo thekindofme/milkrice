@@ -55,14 +55,13 @@ pub fn data_dir() -> PathBuf {
         Some(d) => PathBuf::from(d),
         None => {
             let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-            let outcome = MIGRATION.get_or_init(|| {
+            MIGRATION.get_or_init(|| {
                 let m = migrate_legacy_data(&base);
                 if let Migration::Failed(e) = &m {
                     eprintln!("could not migrate the old Margin data folder, leaving it untouched: {e}");
                 }
                 m
             });
-            let _ = outcome;
             let dir = base.join("Milkrice");
             let _ = std::fs::create_dir_all(&dir);
             restrict_to_owner(&dir);
