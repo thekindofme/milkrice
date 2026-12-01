@@ -70,7 +70,7 @@ img { max-width: 100%; height: auto; display: block; }
 a { color: inherit; text-decoration-line: underline; text-decoration-thickness: 1px; text-underline-offset: 0.22em; text-decoration-color: var(--hair-2); }
 a:hover { text-decoration-color: var(--chili); }
 h1, h2, h3, p, ul, ol, dl, dd, figure, pre { margin: 0; }
-h1, h2, .display { font-family: var(--serif); font-weight: 400; font-variation-settings: "SOFT" 100; letter-spacing: -0.02em; text-wrap: balance; }
+h1, h2 { font-family: var(--serif); font-weight: 400; font-variation-settings: "SOFT" 100; letter-spacing: -0.02em; text-wrap: balance; }
 code, .path { font-family: var(--mono); font-size: .86em; background: var(--cream-2); padding: 1px 5px; border-radius: 5px; color: var(--ink); overflow-wrap: break-word; }
 
 .skip { position: absolute; left: -999px; top: 8px; background: var(--ink); color: var(--cream); padding: 8px 12px; border-radius: 8px; z-index: 20; }
@@ -145,14 +145,6 @@ code, .path { font-family: var(--mono); font-size: .86em; background: var(--crea
 @media (min-width: 1000px) {
   .hero { min-height: calc(100svh - 76px); padding-block: 24px 72px; }
 }
-
-/* ---------- the name */
-.name { border-block: 1px solid var(--hair); }
-.name .wrap { display: grid; gap: 14px 56px; padding-block: 44px; }
-.name p { color: var(--ink-2); max-width: 40rem; text-wrap: pretty; }
-.name .display { font-size: clamp(1.5rem, 2.6vw, 2rem); line-height: 1.15; color: var(--ink); }
-.name .display span { color: var(--ink-3); font-style: italic; font-weight: 300; }
-@media (min-width: 900px) { .name .wrap { grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); align-items: center; } }
 
 /* ---------- sections */
 .sec { padding-block: clamp(72px, 11vw, 128px); }
@@ -339,7 +331,7 @@ code, .path { font-family: var(--mono); font-size: .86em; background: var(--crea
   color: var(--band-ink);
 }
 .band .eyebrow { color: #a9d3a0; }
-.band .sec-h p, .band .muted { color: var(--band-ink-2); }
+.band .sec-h p { color: var(--band-ink-2); }
 .band a { text-decoration-color: rgba(246, 240, 223, .4); }
 .big { font: 400 clamp(1.4rem, 2.5vw, 1.9rem)/1.28 var(--serif); font-variation-settings: "SOFT" 100; letter-spacing: -0.012em; text-wrap: balance; }
 .flow { display: grid; gap: 18px; }
@@ -519,7 +511,6 @@ code, .path { font-family: var(--mono); font-size: .86em; background: var(--crea
 .picks { display: grid; gap: 16px; margin-top: clamp(28px, 4vw, 44px); }
 @media (min-width: 760px) { .picks { grid-template-columns: 1fr 1fr; } }
 .picks .card ul { margin: 0; padding-left: 1.1em; color: var(--ink-2); font-size: .97rem; display: grid; gap: 6px; }
-.cmp-more { margin-top: 26px; }
 .doc-wide .doc-body { max-width: 62rem; }
 .doc-body .cmp-wrap { margin-block: 18px 8px; }
 .doc-body .cmp { font-size: .9rem; min-width: 820px; }
