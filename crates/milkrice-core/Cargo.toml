@@ -24,7 +24,7 @@ which = "8"
 rrule = "0.14"
 sha2 = "0.10"
 chrono-tz = "0.10"
-transcribe-rs = { version = "0.3.12", features = ["onnx", "whisper-metal"] }
+transcribe-rs = { version = "0.3.12", features = ["onnx", "whisper-cpp"] }
 ort = { version = "=2.0.0-rc.12", features = ["ndarray"] }
 ndarray = "0.17"
 rustfft = "6"
@@ -32,6 +32,8 @@ cpal = "0.16"
 rubato = "0.16"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Metal acceleration for Whisper. Kept macOS-only so the crate also builds (and its tests run) on Linux.
+transcribe-rs = { version = "0.3.12", features = ["whisper-metal"] }
 screencapturekit = "11"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDate", "NSError", "NSURL", "NSRunLoop", "block2"] }
