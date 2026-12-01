@@ -59,7 +59,7 @@ impl Transcriber {
     /// Transcribe 16 kHz mono samples to text.
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
         let opts = TranscribeOptions { language: self.language.clone(), ..Default::default() };
-        let r = self.engine.transcribe(samples, &opts).map_err(|e| anyhow!("{e}"))?;
+        let r = self.engine.transcribe(samples, &opts).map_err(|e| anyhow!("transcribing with {}: {e}", self.model_id))?;
         Ok(clean_text(&r.text))
     }
 }

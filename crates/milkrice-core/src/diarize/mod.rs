@@ -4,8 +4,14 @@ use anyhow::{anyhow, bail, Result};
 use ort::{session::Session, value::Tensor};
 use std::path::Path;
 
-pub const EMBED_MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx";
 pub const EMBED_MODEL_FILE: &str = "speaker-wespeaker-resnet34.onnx";
+/// The speaker-embedding model, pinned like the speech models in the catalog.
+pub const EMBED_MODEL: crate::catalog::ModelFile = crate::catalog::ModelFile {
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
+    name: EMBED_MODEL_FILE,
+    size: 26_530_550,
+    sha256: "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012",
+};
 
 pub mod fbank;
 

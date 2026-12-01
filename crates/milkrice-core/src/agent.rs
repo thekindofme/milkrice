@@ -35,26 +35,32 @@ fn ts(ms: u64) -> String {
 pub fn parse_ts(s: &str) -> Result<u64> {
     let parts: Vec<u64> = s.split(':').map(|p| p.trim().parse::<u64>()).collect::<std::result::Result<_, _>>()
         .map_err(|_| anyhow!("bad time '{s}', use mm:ss"))?;
-    let secs = match parts.as_slice() {
-        [s] => *s,
-        [m, s] => m * 60 + s,
-        [h, m, s] => h * 3600 + m * 60 + s,
+    let (h, m, sec) = match parts.as_slice() {
+        [s] => (0, 0, *s),
+        [m, s] => (0, *m, *s),
+        [h, m, s] => (*h, *m, *s),
         _ => bail!("bad time '{s}'"),
     };
-    Ok(secs * 1000)
+    // Checked: the value comes straight from an agent's tool call.
+    h.checked_mul(3600)
+        .and_then(|x| x.checked_add(m.checked_mul(60)?))
+        .and_then(|x| x.checked_add(sec))
+        .and_then(|x| x.checked_mul(1000))
+        .ok_or_else(|| anyhow!("time '{s}' is too large"))
 }
 
 /// "7d", "24h", "2w" -> cutoff
 pub fn parse_since(s: &str) -> Result<DateTime<Utc>> {
-    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    // The unit is the last character, which need not be one byte ("7д").
+    let (n, unit) = s.split_at(s.char_indices().last().map_or(0, |(i, _)| i));
     let n: i64 = n.parse().map_err(|_| anyhow!("bad --since '{s}', use e.g. 7d, 24h, 2w"))?;
     let d = match unit {
-        "h" => Duration::hours(n),
-        "d" => Duration::days(n),
-        "w" => Duration::weeks(n),
+        "h" => Duration::try_hours(n),
+        "d" => Duration::try_days(n),
+        "w" => Duration::try_weeks(n),
         _ => bail!("bad --since unit in '{s}' (h, d, w)"),
     };
-    Ok(Utc::now() - d)
+    d.and_then(|d| Utc::now().checked_sub_signed(d)).ok_or_else(|| anyhow!("--since '{s}' is out of range"))
 }
 
 pub fn resolve(store: &Store, id: &str) -> Result<Meeting> {

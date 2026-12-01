@@ -214,7 +214,10 @@ pub fn export(m: &Meeting, segs: &[Segment], opts: &ExportOptions, previous: Opt
     if let Some(prev) = previous.filter(|p| *p != path && p.is_file()) {
         if existing.is_none() {
             existing = std::fs::read_to_string(prev).ok();
-            std::fs::rename(prev, &path).ok();
+            // If the old note can't be moved it stays behind as a duplicate of the one written below.
+            if let Err(e) = std::fs::rename(prev, &path) {
+                log::warn!("could not move {} to {}: {e}", prev.display(), path.display());
+            }
         }
     }
     let content = merge(existing.as_deref().unwrap_or(""), &render_front_matter(m, opts), &render_block(m, segs, opts));

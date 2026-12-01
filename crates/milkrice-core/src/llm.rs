@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -29,19 +29,56 @@ pub struct ProviderInfo {
     pub detail: String,
 }
 
+/// Wait for a child to exit; once `timeout` has passed, kill and reap it and return None.
+fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(Some(st));
+        }
+        if start.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Everything the user's login shell may take to print its PATH, rc files included.
+const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run `shell -ilc script` and return its stdout, or None if it fails or outlives `timeout`.
+fn login_shell_output(shell: &str, script: &str, timeout: Duration) -> Option<String> {
+    let mut child = Command::new(shell)
+        .args(["-ilc", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut so = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = so.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    wait_or_kill(&mut child, timeout).ok()??;
+    // Something an rc file left running can keep the pipe open after the shell is gone.
+    let out = rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// The PATH a new terminal would have, exactly as the user's login shell reports it (no extras
 /// added). Used to tell whether `milkrice` will be found when the user or an agent runs it.
 pub fn login_shell_path() -> Option<&'static str> {
     static P: OnceLock<Option<String>> = OnceLock::new();
+    // The first caller holds the lock for everyone else (every AI call, the agents screen), so
+    // an rc file that waits for input must not be able to hold it forever.
     P.get_or_init(|| {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let out = Command::new(&shell)
-            .args(["-ilc", "printf '__MILKRICE_PATH__%s__END__' \"$PATH\""])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        let s = login_shell_output(&shell, "printf '__MILKRICE_PATH__%s__END__' \"$PATH\"", LOGIN_SHELL_TIMEOUT)?;
         let a = s.find("__MILKRICE_PATH__")? + "__MILKRICE_PATH__".len();
         let b = s[a..].find("__END__")? + a;
         Some(s[a..b].to_string())
@@ -115,16 +152,8 @@ fn run(mut cmd: Command, stdin: &str, timeout: Duration) -> Result<String> {
         let _ = se.read_to_string(&mut s);
         s
     });
-    let start = Instant::now();
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            bail!("AI request timed out after {}s", timeout.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let Some(status) = wait_or_kill(&mut child, timeout)? else {
+        bail!("AI request timed out after {}s", timeout.as_secs());
     };
     let out = out_t.join().unwrap_or_default();
     let err = err_t.join().unwrap_or_default();
@@ -224,8 +253,29 @@ fn ollama_probe() -> (bool, Option<String>) {
         Err(_) => return (false, None),
     };
     let Ok(r) = client.get("http://127.0.0.1:11434/api/tags").send() else { return (false, None) };
-    let v: serde_json::Value = r.json().unwrap_or_default();
+    let status = r.status();
+    let v: serde_json::Value = r.json().unwrap_or_else(|e| {
+        log::warn!("Ollama answered /api/tags (HTTP {status}) with something unreadable: {e}");
+        serde_json::Value::Null
+    });
     (true, first_local_model(&v))
+}
+
+/// The text of an `/api/generate` reply. Ollama reports problems (unknown model, out of memory)
+/// as `{"error": "..."}`, usually with an error status.
+fn ollama_reply(status: reqwest::StatusCode, body: &str) -> Result<String> {
+    let v: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) if !status.is_success() => bail!("Ollama returned HTTP {status}"),
+        Err(e) => return Err(e).context("reading Ollama's reply"),
+    };
+    if let Some(e) = v["error"].as_str() {
+        bail!("Ollama: {e}");
+    }
+    if !status.is_success() {
+        bail!("Ollama returned HTTP {status}");
+    }
+    Ok(v["response"].as_str().unwrap_or_default().to_string())
 }
 
 /// Ollama "cloud" models (e.g. `gpt-oss:120b-cloud`) are listed next to local ones but run on
@@ -279,11 +329,11 @@ pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str) -> 
                 .arg("-");
             let full = format!("{system}\n\n---\n\n{prompt}\n\nRespond with only the requested output. Do not run commands or read files.");
             let res = run(c, &full, timeout);
-            let text = std::fs::read_to_string(&out_file).unwrap_or_default();
+            let text = std::fs::read_to_string(&out_file);
             // Remove it on failure or timeout too: it can hold part of the notes.
             let _ = std::fs::remove_file(&out_file);
             res?;
-            text
+            text.context("Codex finished without writing its answer")?
         }
         Provider::Ollama => {
             let client = reqwest::blocking::Client::builder().timeout(timeout).build()?;
@@ -292,8 +342,9 @@ pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str) -> 
                 "model": m, "stream": false, "system": system, "prompt": prompt,
                 "options": {"temperature": 0.2}
             });
-            let v: serde_json::Value = client.post("http://127.0.0.1:11434/api/generate").json(&body).send()?.json()?;
-            v["response"].as_str().unwrap_or_default().to_string()
+            let resp = client.post("http://127.0.0.1:11434/api/generate").json(&body).send().context("calling Ollama")?;
+            let status = resp.status();
+            ollama_reply(status, &resp.text().context("reading Ollama's reply")?)?
         }
     };
     let out = out.trim().to_string();
@@ -522,6 +573,38 @@ mod tests {
         assert_eq!(first_local_model(&tags).as_deref(), Some("llama3.2:3b"));
         let only_cloud = serde_json::json!({"models": [{"name": "gpt-oss:20b-cloud"}]});
         assert_eq!(first_local_model(&only_cloud), None);
+    }
+
+    #[test]
+    fn ollama_errors_are_reported_not_called_empty() {
+        use reqwest::StatusCode;
+        assert_eq!(ollama_reply(StatusCode::OK, r#"{"response": "notes"}"#).unwrap(), "notes");
+        let e = ollama_reply(StatusCode::NOT_FOUND, r#"{"error": "model 'llama9' not found"}"#).unwrap_err();
+        assert_eq!(e.to_string(), "Ollama: model 'llama9' not found");
+        let e = ollama_reply(StatusCode::OK, r#"{"error": "out of memory"}"#).unwrap_err();
+        assert!(e.to_string().contains("out of memory"));
+        let e = ollama_reply(StatusCode::BAD_GATEWAY, "<html>").unwrap_err();
+        assert!(e.to_string().contains("502"), "{e}");
+        assert!(ollama_reply(StatusCode::OK, "<html>").is_err());
+    }
+
+    #[test]
+    fn a_login_shell_that_hangs_is_given_up_on() {
+        let start = Instant::now();
+        assert_eq!(login_shell_output("/bin/sh", "sleep 30", Duration::from_millis(300)), None);
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert_eq!(login_shell_output("/bin/sh", "printf hi", Duration::from_secs(10)).as_deref(), Some("hi"));
+        assert_eq!(login_shell_output("/nonexistent/shell", "printf hi", Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_timeout_is_killed() {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "sleep 30"]);
+        let start = Instant::now();
+        let e = run(c, "", Duration::from_millis(300)).unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
