@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize;
 
 /// The vault format this build reads and writes (`vault.json` → `format`).
 pub const FORMAT: u32 = 1;
@@ -48,6 +49,12 @@ pub struct Vault {
     pub vault_id: VaultId,
     pub key_id: u32,
     pub key: Key,
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 /// Create the directories from `root` down to `dir`, refusing to go through a symlink

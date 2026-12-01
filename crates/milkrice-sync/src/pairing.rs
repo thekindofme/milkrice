@@ -17,6 +17,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroize;
 
 /// How long a QR code stays good. A photo of the screen is useless after this.
 pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
@@ -38,7 +39,7 @@ pub struct Pairing {
 
 impl Drop for Pairing {
     fn drop(&mut self) {
-        self.secret = [0; 32];
+        self.secret.zeroize();
     }
 }
 
@@ -153,7 +154,7 @@ pub struct Joiner {
 
 impl Drop for Joiner {
     fn drop(&mut self) {
-        self.secret = [0; 32];
+        self.secret.zeroize();
     }
 }
 
@@ -191,9 +192,10 @@ impl Joiner {
         let Ok(b) = read_capped(&self.resp_path, MAX_PAIR_FILE) else { return Ok(None) };
         let Ok(resp) = serde_json::from_slice::<Response>(&b) else { return Ok(None) };
         let (key_id, key) = pair::open_grant(&self.derived, &self.invite, &resp)?;
-        let v = Vault::open(&self.root, key)?;
+        let mut v = Vault::open(&self.root, key)?;
         ensure!(v.vault_id == self.invite.vault_id, "the sync folder holds a different vault than the QR code named");
         let _ = std::fs::remove_file(&self.resp_path);
-        Ok(Some(Vault { key_id, ..v }))
+        v.key_id = key_id;
+        Ok(Some(v))
     }
 }

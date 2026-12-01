@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -81,23 +82,24 @@ pub fn config() -> Result<Config> {
 pub const KEYCHAIN_SERVICE: &str = "Milkrice Sync";
 
 fn store_key(vault_id: &str, key: &Key) -> Result<()> {
+    let hex_key = Zeroizing::new(hex::encode(key));
     if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
-        return Ok(std::fs::write(path, hex::encode(key))?); // tests only
+        return Ok(std::fs::write(path, hex_key.as_bytes())?); // tests only
     }
     #[cfg(target_os = "macos")]
     {
-        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, vault_id, hex::encode(key).as_bytes())
+        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, vault_id, hex_key.as_bytes())
             .context("couldn't save the sync key to the keychain")
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (vault_id, key);
+        let _ = (vault_id, hex_key);
         bail!("the keychain is only available on macOS; set MILKRICE_SYNC_KEYFILE")
     }
 }
 
 fn load_key(vault_id: &str) -> Result<Key> {
-    let hex_key = if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
+    let hex_key = Zeroizing::new(if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
         std::fs::read_to_string(path)?.into_bytes()
     } else {
         #[cfg(target_os = "macos")]
@@ -110,8 +112,9 @@ fn load_key(vault_id: &str) -> Result<Key> {
             let _ = vault_id;
             bail!("the keychain is only available on macOS; set MILKRICE_SYNC_KEYFILE")
         }
-    };
-    hex::decode(String::from_utf8(hex_key)?.trim())?.try_into().ok().context("bad key in keychain")
+    });
+    let key = Zeroizing::new(hex::decode(std::str::from_utf8(&hex_key)?.trim())?);
+    key.as_slice().try_into().ok().context("bad key in keychain")
 }
 
 fn delete_key(vault_id: &str) -> Result<()> {

@@ -9,7 +9,7 @@ use milkrice_sync::folder::Vault;
 use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -18,7 +18,7 @@ const EVERY: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Rt {
     /// The open vault, keyed by vault id (opening reads the key from the keychain).
-    vault: Option<(String, Vault)>,
+    vault: Option<(String, Arc<Vault>)>,
     pairing: Option<Pairing>,
     last_ok: Option<DateTime<Utc>>,
     error: Option<String>,
@@ -73,7 +73,7 @@ fn with_vault<T>(f: impl FnOnce(&desktop::Config, &Vault) -> anyhow::Result<T>) 
     let v = match cached {
         Some(v) => v,
         None => {
-            let v = desktop::open_vault(&cfg)?;
+            let v = Arc::new(desktop::open_vault(&cfg)?);
             rt().0.lock().vault = Some((cfg.vault_id.clone(), v.clone()));
             v
         }

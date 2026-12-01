@@ -15,6 +15,7 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 pub const QR_PREFIX: &str = "milkrice-pair:1:";
 pub type Session = [u8; 8];
@@ -48,10 +49,22 @@ impl Invite {
 }
 
 /// What both sides derive once they hold each other's public keys.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Derived {
     pub pair_key: Key,
     pub code: String,
+}
+
+impl Drop for Derived {
+    fn drop(&mut self) {
+        self.pair_key.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Derived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Derived").field("pair_key", &"<redacted>").field("code", &self.code).finish()
+    }
 }
 
 pub fn derive(own_secret: &[u8; 32], peer_pub: &[u8; 32], invite: &Invite, phone_pub: &[u8; 32]) -> Result<Derived> {
