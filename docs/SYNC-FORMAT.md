@@ -302,7 +302,8 @@ card JSON = {"name": "<device name>", "kind": "iphone"}
 
 The Mac polls for the request file. A file that isn't complete JSON yet is waited out. For a
 parsed request it MUST check `v == 1`, decode `pub` (32 bytes), derive §8.2, and open `card`; a
-request that fails any check is an error and is not remembered. The **first** request that
+request that fails any check is not remembered and is waited out like an incomplete file, so a
+forged file can't end the attempt. The **first** request that
 authenticates is kept for the rest of the attempt; later requests are ignored. The Mac shows the
 device name (after removing control and bidi-override characters, at most 64 characters) and
 `code`, and asks the person whether the codes on both screens match.
