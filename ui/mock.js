@@ -39,7 +39,7 @@
   const fcount = (id) => db.filed.filter(([, f]) => f === id).length;
   const foldersOf = (mid) => db.filed.filter(([m]) => m === mid).map(([, f]) => db.folders.find((x) => x.id === f)).filter(Boolean);
   const models = [
-    ["parakeet-v2", "Parakeet TDT 0.6B v2", "The sharpest English model for everyday meetings", 451, ["en"], 0.86, 0.86, false, true, true],
+    ["parakeet-v2", "Parakeet TDT 0.6B v2", "The sharpest English model for everyday meetings", 661, ["en"], 0.86, 0.86, false, true, true],
     ["parakeet-v3", "Parakeet TDT 0.6B v3", "Fast, accurate notes in 25 European languages", 456, ["en", "de", "fr"], 0.82, 0.86, false, true, true],
     ["canary-180m-flash", "Canary 180M Flash", "Tiny and instant, runs well on any hardware", 146, ["en", "de", "es", "fr"], 0.75, 0.92, true, true, false],
     ["whisper-medium", "Whisper Medium", "Broadest language coverage, a little slower", 469, Array(99).fill("x"), 0.78, 0.45, true, false, false],
@@ -141,7 +141,6 @@
     start_recording: ({ id }) => {
       emit("rec-state", { recording: true, meeting_id: id, paused: false, elapsed_ms: 0, system_audio: true });
       // Fake live transcript lines so the onboarding test and live views have something to show.
-      clearTimeout(db.fakeT);
       const lines = ["Testing, testing, one two three.", "Today I'm working on the onboarding flow.", "Milkrice should pick this up on its own."];
       lines.forEach((text, i) => setTimeout(() => {
         const seg = { id: 100 + i, start_ms: 1500 + i * 3500, end_ms: 4500 + i * 3500, source: "mic", speaker: "me", text };
