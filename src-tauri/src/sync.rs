@@ -116,7 +116,13 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
         let app = app.clone();
         std::thread::spawn(move || {
             log::info!("sync: an iPhone asked for notes on {id}");
-            let res = crate::recorder::after_meeting(&app, &id);
+            let before = notes_of(&app, &id);
+            let mut res = crate::recorder::after_meeting(&app, &id);
+            if res.is_ok() && notes_of(&app, &id) == before {
+                // Unchanged notes (none are written for an empty transcript) leave the request
+                // pending, so every pass would ask again.
+                res = Err(anyhow::anyhow!("no notes came out; is the transcript empty?"));
+            }
             let mut g = rt().0.lock();
             g.writing.remove(&id);
             if let Err(e) = res {
@@ -131,6 +137,12 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
         });
     }
     Ok(())
+}
+
+/// A failed read counts as "no notes": at worst one request isn't retried until relaunch.
+fn notes_of(app: &AppHandle, id: &str) -> Option<String> {
+    let state = app.state::<AppState>();
+    state.store.get_meeting(id).ok().flatten().map(|m| m.enhanced)
 }
 
 pub fn status() -> Value {
