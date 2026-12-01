@@ -164,11 +164,19 @@ fn run(mut cmd: Command, stdin: &str, timeout: Duration) -> Result<String> {
     Ok(out)
 }
 
-pub fn codex_default_model() -> String {
-    codex_model()
+const CLAUDE_DEFAULT_MODEL: &str = "haiku";
+
+/// Who wrote a note, as stored in `Meeting::enhanced_by`: "claude:haiku", "codex:<model>" or
+/// "ollama:<model>". `model` empty = provider default.
+pub fn provenance(provider: Provider, model: &str) -> String {
+    match provider {
+        Provider::Claude => format!("claude:{}", if model.is_empty() { CLAUDE_DEFAULT_MODEL } else { model }),
+        Provider::Codex => format!("codex:{}", if model.is_empty() { codex_default_model() } else { model.to_string() }),
+        Provider::Ollama => format!("ollama:{model}"),
+    }
 }
 
-fn codex_model() -> String {
+pub fn codex_default_model() -> String {
     // Prefer the newest "luna" model the user's Codex knows about.
     let cache = dirs::home_dir().unwrap_or_default().join(".codex/models_cache.json");
     let text = std::fs::read_to_string(cache).unwrap_or_default();
@@ -208,7 +216,7 @@ pub fn detect() -> Vec<ProviderInfo> {
         name: "Claude Haiku",
         available: claude.is_some(),
         signed_in: claude_in,
-        model: "haiku".into(),
+        model: CLAUDE_DEFAULT_MODEL.into(),
         detail: claude_detail,
     });
 
@@ -227,7 +235,7 @@ pub fn detect() -> Vec<ProviderInfo> {
         name: "Codex Luna",
         available: codex.is_some(),
         signed_in: codex_in,
-        model: codex_model(),
+        model: codex_default_model(),
         detail: codex_detail,
     });
 
@@ -304,7 +312,7 @@ pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str) -> 
             c.args([
                 "-p",
                 "--model",
-                if model.is_empty() { "haiku" } else { model },
+                if model.is_empty() { CLAUDE_DEFAULT_MODEL } else { model },
                 "--output-format",
                 "text",
                 "--tools",
@@ -321,7 +329,7 @@ pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str) -> 
         Provider::Codex => {
             let bin = find_bin("codex").ok_or_else(|| anyhow!("Codex CLI not found"))?;
             let out_file = scratch_dir().join(format!("codex-{}.txt", uuid::Uuid::new_v4()));
-            let m = if model.is_empty() { codex_model() } else { model.to_string() };
+            let m = if model.is_empty() { codex_default_model() } else { model.to_string() };
             let mut c = Command::new(bin);
             c.args(["exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-m", &m])
                 .args(["-c", "model_reasoning_effort=low", "-c", "notify=[]", "--color", "never", "-o"])
@@ -612,6 +620,15 @@ mod tests {
         let m = parse_speaker_map("Sure: {\"s1\": \"Priya\", \"me\": \"x\", \"s2\": \"\"}");
         assert_eq!(m.len(), 1);
         assert_eq!(m["s1"], "Priya");
+    }
+
+    #[test]
+    fn provenance_names_the_provider_and_model() {
+        assert_eq!(provenance(Provider::Claude, ""), "claude:haiku");
+        assert_eq!(provenance(Provider::Claude, "sonnet"), "claude:sonnet");
+        assert_eq!(provenance(Provider::Codex, "gpt-6-luna"), "codex:gpt-6-luna");
+        assert!(provenance(Provider::Codex, "").starts_with("codex:"));
+        assert_eq!(provenance(Provider::Ollama, "llama3.2:3b"), "ollama:llama3.2:3b");
     }
 }
 

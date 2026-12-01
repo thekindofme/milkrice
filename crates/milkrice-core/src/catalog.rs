@@ -30,7 +30,7 @@ pub struct ModelSpec {
     /// Files fetched from the model's upstream source.
     #[serde(skip)]
     pub files: &'static [ModelFile],
-    /// Directory (for archives) or file name (for Whisper .bin) inside the models dir.
+    /// Directory (multi-file models) or file name (Whisper .bin) inside the models dir.
     pub local_name: &'static str,
     pub size_mb: u64,
     pub languages: &'static [&'static str],

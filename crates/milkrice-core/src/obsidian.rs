@@ -101,7 +101,7 @@ fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> String {
     let date = if opts.link_daily_note { format!("[[{}]]", local.format("%Y-%m-%d")) } else { local.format("%Y-%m-%d").to_string() };
     let mut meta = format!("{date} · {}", local.format("%H:%M"));
     if m.duration_ms > 0 {
-        let _ = write!(meta, " · {} min", (m.duration_ms + 30_000) / 60_000);
+        let _ = write!(meta, " · {} min", crate::rounded_minutes(m.duration_ms));
     }
     if !people.is_empty() {
         let _ = write!(meta, " · with {}", people.join(", "));
@@ -145,7 +145,7 @@ fn render_front_matter(m: &Meeting, opts: &ExportOptions) -> String {
     let _ = writeln!(f, "date: {}", local.format("%Y-%m-%d"));
     let _ = writeln!(f, "time: \"{}\"", local.format("%H:%M"));
     if m.duration_ms > 0 {
-        let _ = writeln!(f, "duration_min: {}", (m.duration_ms + 30_000) / 60_000);
+        let _ = writeln!(f, "duration_min: {}", crate::rounded_minutes(m.duration_ms));
     }
     let people: Vec<String> = m.attendees.iter().filter(|a| !a.is_self).map(|a| yaml_str(&link(&a.name, opts.link_people))).collect();
     if !people.is_empty() {

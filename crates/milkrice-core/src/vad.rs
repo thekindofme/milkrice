@@ -43,6 +43,8 @@ pub struct Utterance {
 
 pub struct Vad {
     cfg: VadConfig,
+    /// `threshold_db` as an amplitude ratio.
+    speech_ratio: f32,
     pending: Vec<f32>,
     noise_floor: f32,
     frames_seen: u64,
@@ -50,8 +52,6 @@ pub struct Vad {
     current: Option<(u64, Vec<f32>)>,
     silence_frames: u64,
     voiced_frames: u64,
-    /// Last frame RMS, handy for level meters.
-    pub level: f32,
 }
 
 fn rms(x: &[f32]) -> f32 {
@@ -64,6 +64,7 @@ fn rms(x: &[f32]) -> f32 {
 impl Vad {
     pub fn new(cfg: VadConfig) -> Self {
         Self {
+            speech_ratio: 10f32.powf(cfg.threshold_db / 20.0),
             cfg,
             pending: Vec::with_capacity(FRAME * 4),
             noise_floor: 0.002,
@@ -72,7 +73,6 @@ impl Vad {
             current: None,
             silence_frames: 0,
             voiced_frames: 0,
-            level: 0.0,
         }
     }
 
@@ -80,15 +80,17 @@ impl Vad {
     pub fn push(&mut self, samples: &[f32]) -> Vec<Utterance> {
         self.pending.extend_from_slice(samples);
         let mut out = Vec::new();
-        let mut off = 0;
-        while self.pending.len() - off >= FRAME {
-            let frame = self.pending[off..off + FRAME].to_vec();
-            off += FRAME;
+        // Taken out so its frames can be borrowed while `self` changes; put back with its buffer.
+        let mut pending = std::mem::take(&mut self.pending);
+        let (frames, rest) = pending.as_chunks::<FRAME>();
+        for frame in frames {
             if let Some(u) = self.process_frame(frame) {
                 out.push(u);
             }
         }
-        self.pending.drain(..off);
+        let done = pending.len() - rest.len();
+        pending.drain(..done);
+        self.pending = pending;
         out
     }
 
@@ -117,13 +119,11 @@ impl Vad {
         Some(Utterance { start_ms: start, samples })
     }
 
-    fn process_frame(&mut self, frame: Vec<f32>) -> Option<Utterance> {
+    fn process_frame(&mut self, frame: &[f32]) -> Option<Utterance> {
         let idx = self.frames_seen;
         self.frames_seen += 1;
-        let e = rms(&frame);
-        self.level = e;
-        let ratio = 10f32.powf(self.cfg.threshold_db / 20.0);
-        let is_speech = e > self.cfg.min_rms && e > self.noise_floor * ratio;
+        let e = rms(frame);
+        let is_speech = e > self.cfg.min_rms && e > self.noise_floor * self.speech_ratio;
         // Noise floor: fall quickly, rise slowly (only on non-speech frames).
         if !is_speech {
             let a = if e < self.noise_floor { 0.2 } else { 0.01 };
@@ -136,7 +136,7 @@ impl Vad {
                 if is_speech {
                     let mut buf: Vec<f32> = self.preroll.drain(..).flatten().collect();
                     let pre_ms = buf.len() as u64 * 1000 / SAMPLE_RATE as u64;
-                    buf.extend_from_slice(&frame);
+                    buf.extend_from_slice(frame);
                     let start = (idx * MS_PER_FRAME).saturating_sub(pre_ms);
                     self.current = Some((start, buf));
                     self.voiced_frames = 1;
@@ -144,8 +144,8 @@ impl Vad {
                     return None;
                 }
             }
-            Some((start, buf)) => {
-                buf.extend_from_slice(&frame);
+            Some((_, buf)) => {
+                buf.extend_from_slice(frame);
                 if is_speech {
                     self.voiced_frames += 1;
                     self.silence_frames = 0;
@@ -153,7 +153,6 @@ impl Vad {
                     self.silence_frames += 1;
                 }
                 let len_ms = buf.len() as u64 * 1000 / SAMPLE_RATE as u64;
-                let start = *start;
                 if self.silence_frames * MS_PER_FRAME >= self.cfg.hangover_ms {
                     // Trim most of the trailing silence.
                     let keep_tail = (200 / MS_PER_FRAME) as usize * FRAME;
@@ -161,17 +160,15 @@ impl Vad {
                     let new_len = buf.len().saturating_sub(trim);
                     buf.truncate(new_len);
                     done = self.finish();
-                } else if len_ms >= self.cfg.max_utterance_ms && !is_speech {
+                } else if (len_ms >= self.cfg.max_utterance_ms && !is_speech) || len_ms >= self.cfg.max_utterance_ms + 4_000 {
+                    // Past the limit: split at the next dip in speech, and never let one chunk
+                    // run away even if there is none.
                     done = self.finish();
-                } else if len_ms >= self.cfg.max_utterance_ms + 4_000 {
-                    // Never let one chunk run away.
-                    done = self.finish();
-                    let _ = start;
                 }
             }
         }
         if self.current.is_none() {
-            self.preroll.push_back(frame);
+            self.preroll.push_back(frame.to_vec());
             let max = (self.cfg.preroll_ms / MS_PER_FRAME) as usize;
             while self.preroll.len() > max {
                 self.preroll.pop_front();

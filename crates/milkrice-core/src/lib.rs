@@ -25,3 +25,8 @@ pub mod vad;
 pub use types::*;
 pub use transcribe_rs;
 pub use crossbeam_channel::{bounded, Receiver, Sender};
+
+/// A duration in whole minutes, rounded to the nearest.
+pub(crate) fn rounded_minutes(ms: u64) -> u64 {
+    (ms + 30_000) / 60_000
+}

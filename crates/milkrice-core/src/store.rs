@@ -59,6 +59,15 @@ pub struct MeetingSummary {
     pub folders: Vec<String>,
 }
 
+/// Which kinds of content a meeting has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentInfo {
+    pub has_notes: bool,
+    pub has_enhanced: bool,
+    /// Transcript segments stored for the meeting.
+    pub segments: usize,
+}
+
 /// Folder colours, in the order new folders take them.
 pub const FOLDER_COLORS: [&str; 8] = ["ember", "sage", "blue", "amber", "violet", "teal", "rose", "slate"];
 
@@ -308,6 +317,23 @@ impl Store {
             )
             .optional()?;
         Ok(m)
+    }
+
+    /// What a meeting holds, without loading its transcript. None for an unknown id.
+    pub fn content_info(&self, id: &str) -> Result<Option<ContentInfo>> {
+        let c = self.conn.lock();
+        Ok(c.query_row(
+            "SELECT notes, enhanced, (SELECT COUNT(*) FROM segments s WHERE s.meeting_id=m.id) FROM meetings m WHERE m.id=?1",
+            [id],
+            |r| {
+                Ok(ContentInfo {
+                    has_notes: !r.get_ref(0)?.as_str()?.trim().is_empty(),
+                    has_enhanced: !r.get_ref(1)?.as_str()?.trim().is_empty(),
+                    segments: r.get::<_, i64>(2)? as usize,
+                })
+            },
+        )
+        .optional()?)
     }
 
     pub fn find_by_event(&self, event_id: &str) -> Result<Option<String>> {
@@ -752,6 +778,22 @@ mod tests {
         assert_eq!(got.speakers_guessed, vec!["s1".to_string()]);
         s.delete_meeting("m1").unwrap();
         assert!(s.segments("m1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn content_info_reports_what_a_meeting_holds() {
+        let dir = std::env::temp_dir().join(format!("milkrice-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("t.sqlite")).unwrap();
+        s.create_meeting(&Meeting { id: "m".into(), title: "Review".into(), created_at: Utc::now(), template: "auto".into(), status: "done".into(), ..Default::default() }).unwrap();
+        assert_eq!(s.content_info("m").unwrap(), Some(ContentInfo::default()));
+        assert_eq!(s.content_info("nope").unwrap(), None);
+        s.set_field("m", "notes", " \n\t").unwrap();
+        s.set_field("m", "enhanced", "### Summary").unwrap();
+        for i in 0..3 {
+            s.add_segment("m", &Segment { id: 0, start_ms: i * 1000, end_ms: i * 1000 + 900, source: AudioSource::Mic, speaker: "me".into(), text: "hi".into() }).unwrap();
+        }
+        assert_eq!(s.content_info("m").unwrap(), Some(ContentInfo { has_notes: false, has_enhanced: true, segments: 3 }));
     }
 }
 

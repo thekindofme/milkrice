@@ -1,4 +1,4 @@
-//! Downloading, unpacking and deleting local model files.
+//! Downloading, verifying and deleting local model files.
 use crate::catalog::{self, ModelSpec};
 use crate::paths;
 use anyhow::{anyhow, bail, Context, Result};

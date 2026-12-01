@@ -76,11 +76,7 @@ fn write_notes(store: &Store, id: &str) -> Result<String> {
     }
     let (sys, prompt) = llm::enhance_prompt(&m, &segs);
     let out = llm::complete(p, &model, &sys, &prompt)?;
-    let by = match p {
-        llm::Provider::Claude => format!("claude:{}", if model.is_empty() { "haiku" } else { &model }),
-        llm::Provider::Codex => format!("codex:{}", if model.is_empty() { llm::codex_default_model() } else { model.clone() }),
-        llm::Provider::Ollama => format!("ollama:{model}"),
-    };
+    let by = llm::provenance(p, &model);
     store.set_field(id, "enhanced", &out)?;
     store.set_field(id, "enhanced_by", &by)?;
     store.set_field(id, "enhanced_edited", "0")?;
