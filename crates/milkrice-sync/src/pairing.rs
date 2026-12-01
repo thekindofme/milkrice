@@ -112,7 +112,10 @@ impl Pairing {
         }
         let Ok(b) = read_capped(&self.req_path, MAX_PAIR_FILE) else { return Ok(None) };
         let Ok(req) = serde_json::from_slice::<Request>(&b) else { return Ok(None) }; // still being written
-        let (d, card) = pair::open_request(&self.secret, &self.invite, &req)?;
+        // Anyone who can write to the folder can drop a request here. One that doesn't
+        // authenticate is waited out, not an error, so it can't end the pairing; the real
+        // phone's request replaces it.
+        let Ok((d, card)) = pair::open_request(&self.secret, &self.invite, &req) else { return Ok(None) };
         let card: DeviceCard = serde_json::from_slice(&card).context("bad device card in pairing request")?;
         let j = Joining { name: display_name(&card.name), code: d.code.clone() };
         self.pending = Some((d, card));
