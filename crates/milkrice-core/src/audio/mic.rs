@@ -150,6 +150,7 @@ pub fn start_mic(
     device: Option<String>,
     tx: Sender<AudioFrame>,
     errors: Option<super::CaptureErrors>,
+    hires: bool,
 ) -> Result<CaptureHandle> {
     let (raw_tx, raw_rx) = bounded::<Vec<f32>>(256);
     let (stop_tx, stop_rx) = bounded::<()>(1);
@@ -190,7 +191,7 @@ pub fn start_mic(
         }
     };
 
-    let mut resampler = match Mono16k::new(rate) {
+    let mut resampler = match Mono16k::with_hires(rate, hires) {
         Ok(r) => r,
         Err(e) => {
             let _ = stop_tx.send(());
@@ -204,8 +205,8 @@ pub fn start_mic(
         .spawn(move || {
             'outer: for chunk in raw_rx.iter() {
                 let mut alive = true;
-                resampler.push(&chunk, |samples| {
-                    if alive && tx.send(AudioFrame { source: AudioSource::Mic, samples }).is_err() {
+                resampler.push(&chunk, |samples, hires| {
+                    if alive && tx.send(AudioFrame { source: AudioSource::Mic, samples, hires }).is_err() {
                         alive = false;
                     }
                 });

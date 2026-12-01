@@ -541,6 +541,7 @@ function renderBanner(force) {
 // ------------------------------------------------------------------ views
 function render(soft) {
   renderBanner();
+  if (S.view !== "note" && player.meeting) stopPlayer();
   $("#homeBtn").hidden = S.view === "home" || S.view === "onboarding";
   const v = $("#view");
   if (S.view === "onboarding") return renderOnboarding(v);
@@ -838,6 +839,7 @@ function renderNote(v, soft) {
   h += `</div>`;
   v.innerHTML = h + dockHtml();
   bindNote(v);
+  bindAudio();
   bindDock();
   const ed = $("#notesEditor");
   if (ed) { autoGrow(ed); if (editorFocused) ed.focus(); }
@@ -963,27 +965,6 @@ function speakersHtml(d) {
     + (hasUnknown ? `<button class="link" id="idSpeakers" style="margin-left:6px">${ICON.people} Identify speakers</button>` : "");
 }
 
-function audioBarHtml(d) {
-  if (!(d.audio || []).length) return "";
-  return `<div class="audio-bar"><audio id="meetingAudio" preload="metadata"></audio>
-    <button class="icon-btn" id="audioToggle" title="Play">${ICON.play}</button>
-    <span class="hint" id="audioPos">Recording kept on this Mac · click any timestamp to replay</span>
-    <span style="flex:1"></span><button class="link" id="audioDelete">Delete recording</button></div>`;
-}
-
-// Play the kept recording from a transcript offset (recordings may be split by resumes).
-function playAt(ms) {
-  const parts = S.detail?.audio || [];
-  if (!parts.length) return;
-  let part = parts[0];
-  for (const p of parts) if (p.offset_ms <= ms) part = p;
-  const a = $("#meetingAudio");
-  if (!a) return;
-  const src = T.core.convertFileSrc(part.path);
-  const seek = () => { a.currentTime = Math.max(0, (ms - part.offset_ms) / 1000 - 0.5); a.play().catch(fail); };
-  if (a.dataset.src !== src) { a.dataset.src = src; a.src = src; a.addEventListener("loadedmetadata", seek, { once: true }); } else seek();
-}
-
 const lineEditing = () => !!$('#transcriptBox [contenteditable="true"]');
 
 // Redraws the transcript in place. Skipped while a line is being edited, so the edit survives;
@@ -991,13 +972,11 @@ const lineEditing = () => !!$('#transcriptBox [contenteditable="true"]');
 function redrawTranscript(d) {
   const tr = $("#transcriptBox");
   if (!tr || lineEditing()) return;
-  const bar = tr.querySelector(".audio-bar");
   tr.innerHTML = transcriptHtml(d);
-  // Keep the same <audio> element, or a redraw would stop playback.
-  const fresh = tr.querySelector(".audio-bar");
-  if (bar && fresh) fresh.replaceWith(bar);
   const sp = $("#speakersBox");
   if (sp) sp.innerHTML = speakersHtml(d);
+  // The audio bar is part of the transcript, so it was replaced too.
+  bindAudio();
 }
 
 function editLine(el) {
@@ -1021,39 +1000,20 @@ async function identifySpeakers() {
   try { await invoke("identify_speakers", { id: S.meetingId }); await refreshDetail(); toast("Speakers named"); } catch (e) { fail(e); }
 }
 
-async function deleteAudio() {
-  if (!confirm("Delete this meeting's recording? The transcript and notes stay.")) return;
-  try { await invoke("delete_meeting_audio", { id: S.meetingId }); } catch (e) { fail(e); return; }
-  S.detail.audio = []; render();
-}
-
-// The transcript is redrawn in place as lines arrive, so its controls are handled on #view,
+// The transcript is redrawn in place as lines arrive, so these controls are handled on #view,
 // which outlives every redraw, instead of being bound to elements that get replaced.
 function bindTranscript() {
   const v = $("#view");
   v.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-play], [data-speaker], #audioToggle, #audioDelete, #idSpeakers");
+    const t = e.target.closest("[data-speaker], #idSpeakers");
     if (!t) return;
-    const a = $("#meetingAudio");
-    if (t.dataset.play) playAt(Number(t.dataset.play));
-    else if (t.dataset.speaker) renameSpeaker(t.dataset.speaker);
-    else if (t.id === "audioDelete") deleteAudio();
-    else if (t.id === "idSpeakers") identifySpeakers();
-    else if (!a) return;
-    else if (!a.src) playAt(S.detail.segments[0]?.start_ms || 0);
-    else if (a.paused) a.play().catch(fail);
-    else a.pause();
+    if (t.dataset.speaker) renameSpeaker(t.dataset.speaker);
+    else identifySpeakers();
   });
   v.addEventListener("dblclick", (e) => {
     const el = e.target.closest("[data-seg]");
     if (el) editLine(el);
   });
-  // Media events don't bubble, so these listen in the capture phase.
-  const onAudio = (type, fn) => v.addEventListener(type, (e) => { if (e.target.id === "meetingAudio") fn(e.target); }, true);
-  const icon = (i) => { const tg = $("#audioToggle"); if (tg) tg.innerHTML = i; };
-  onAudio("play", () => icon(ICON.pause));
-  onAudio("pause", () => icon(ICON.play));
-  onAudio("timeupdate", (a) => { const el = $("#audioPos"); if (el) el.textContent = `Playing ${fmtTs(a.currentTime * 1000)}`; });
 }
 
 function transcriptHtml(d) {
@@ -1550,9 +1510,10 @@ function renderSettings(v) {
   <div class="row"><div class="rl"><b>Microphone</b><span>Your voice is always labelled as you.</span></div><select class="field" id="micSel"><option value="">System default</option></select></div>
   <div class="row"><div class="rl"><b>Capture other participants</b><span>Transcribes everyone else on the call, not just you.</span></div>${sw("capture_system", s.capture_system)}</div>
   <div class="row"><div class="rl"><b>Recognise speakers</b><span>Tells voices apart locally; names come from the invite.</span></div>${sw("diarize", s.diarize)}</div>
-  <div class="row"><div class="rl"><b>Keep recordings</b><span>Off by default. When on, each meeting's audio is saved on this Mac (you left, the call right, ~20 MB/hour) so you can replay any moment from the transcript.</span></div>${sw("keep_audio", s.keep_audio)}</div>
+  <div class="row"><div class="rl"><b>Keep recordings</b><span>Off by default. When on, each meeting's audio is saved on this Mac (about 60 MB an hour) so you can replay any moment from the transcript.</span></div>${sw("keep_audio", s.keep_audio)}</div>
   ${s.keep_audio ? `<div class="row"><div class="rl"><b>Delete recordings after</b><span id="audioUsage">Transcripts and notes are always kept.</span></div>${seg("audio_retention_days", String(s.audio_retention_days), [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["0", "Never"]])}</div>` : ""}
   <div class="row"><div class="rl"><b>Your name</b><span>Used for your lines in transcripts.</span></div><input class="field" id="userName" value="${esc(s.user_name)}" placeholder="Me" /></div>
+  <p class="hint build-info" id="buildInfo">${buildInfoHtml()}</p>
   </div>`;
   v.innerHTML = h;
   bindSettings(v);
@@ -2048,6 +2009,9 @@ function wireEvents() {
     const changed = r.recording !== S.rec.recording || r.paused !== S.rec.paused || r.meeting_id !== S.rec.meeting_id || r.system_audio !== S.rec.system_audio || !!r.auto !== !!S.rec.auto;
     if (!r.recording) S.autoTitle = null;
     const finishing = r.finishing;
+    // The call-audio capture hears everything this Mac plays, so replaying a recording while
+    // recording would put it in the transcript as "the others".
+    if (r.recording && !S.rec.recording && player.meeting) stopPlayer();
     S.rec = r;
     if (finishing) toast("Recording stopped");
     if (changed) { render(true); renderSidebar(); renderSysWarn(); if (!r.recording) { S.sysWarn = false; loadMeetings(); } }
@@ -2093,6 +2057,7 @@ function wireEvents() {
   try {
     wireEvents();
     [S.settings, S.perms, S.prompt] = await Promise.all([invoke("get_settings"), invoke("permissions"), invoke("current_prompt")]);
+    S.build = await invoke("get_build_info").catch(() => null);
     await Promise.all([loadMeetings(), loadModels(), loadEvents(), loadFolders()]);
     if (!S.settings.onboarded) { S.view = "onboarding"; S.vaults = await invoke("obsidian_vaults").catch(() => []); }
     render();
