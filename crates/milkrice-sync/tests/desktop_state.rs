@@ -1,5 +1,5 @@
 //! The Mac's local sync state (`state.json`): a damaged file stops sync instead of letting this
-//! Mac overwrite other devices' edits.
+//! Mac overwrite other devices' edits, and state left from an earlier setup isn't reused.
 //! One test function, because it points `MILKRICE_HOME` at a temporary folder.
 mod common;
 use common::TempDir;
@@ -17,7 +17,7 @@ fn wall() -> u64 {
 }
 
 #[test]
-fn damaged_state_never_overwrites_other_devices() {
+fn damaged_or_stale_state_never_overwrites_other_devices() {
     let tmp = TempDir::new("desktop-state");
     std::env::set_var("MILKRICE_HOME", tmp.0.join("home"));
     std::env::set_var("MILKRICE_SYNC_KEYFILE", tmp.0.join("key.hex"));
@@ -57,4 +57,18 @@ fn damaged_state_never_overwrites_other_devices() {
     let r = desktop::sync_pass(&cfg, &mac, &store).unwrap();
     assert_eq!(r.imported, vec!["mac-1".to_string()]);
     assert_eq!(store.get_meeting("mac-1").unwrap().unwrap().title, "Budget review (moved to Friday)");
+
+    // Sync is turned off and set up again (a new device id), and a pass that was still running
+    // saves the old state after leaving removed it. That state must not be reused.
+    let stale = std::fs::read(&state_path).unwrap();
+    desktop::leave().unwrap();
+    assert!(!state_path.exists());
+    std::fs::write(&state_path, &stale).unwrap();
+    let cfg2 = desktop::init(Some(tmp.0.join("drive/two"))).unwrap();
+    assert_ne!(cfg2.device_id, cfg.device_id);
+    let mac2 = desktop::open_vault(&cfg2).unwrap();
+    assert_eq!(desktop::sync_pass(&cfg2, &mac2, &store).unwrap().exported, 1);
+    assert!(mac2.root.join("m/mac-1").join(format!("{}.rec", cfg2.device_id)).exists());
+    assert!(!mac2.root.join("m/mac-1").join(format!("{}.rec", cfg.device_id)).exists(), "nothing is written under the old device id");
+    assert_eq!(desktop::sync_pass(&cfg2, &mac2, &store).unwrap().exported, 0, "a quiet pass uploads nothing");
 }

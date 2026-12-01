@@ -114,14 +114,23 @@ fn load_key(vault_id: &str) -> Result<Key> {
     hex::decode(String::from_utf8(hex_key)?.trim())?.try_into().ok().context("bad key in keychain")
 }
 
-fn delete_key(vault_id: &str) {
+fn delete_key(vault_id: &str) -> Result<()> {
     if std::env::var("MILKRICE_SYNC_KEYFILE").is_ok() {
-        return;
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
-    let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, vault_id);
+    {
+        // errSecItemNotFound: the key is already gone, which is the goal.
+        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+        if let Err(e) = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, vault_id) {
+            if e.code() != ERR_SEC_ITEM_NOT_FOUND {
+                return Err(e).context("couldn't remove the sync key from the keychain");
+            }
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = vault_id;
+    Ok(())
 }
 
 pub fn open_vault(cfg: &Config) -> Result<Vault> {
@@ -185,10 +194,16 @@ pub fn init(folder: Option<PathBuf>) -> Result<Config> {
 /// and the vault folder is left for the other devices.
 pub fn leave() -> Result<()> {
     let cfg = config()?;
-    delete_key(&cfg.vault_id);
+    delete_key(&cfg.vault_id)?;
+    // Only the device list shows the card; the folder may be offline or already gone.
     let _ = std::fs::remove_file(cfg.folder.join("devices").join(format!("{}.dev", cfg.device_id)));
-    for f in ["config.json", "state.json"] {
-        let _ = std::fs::remove_file(sync_dir().join(f));
+    // config.json last, so a failure leaves sync set up and leaving can be retried.
+    for f in ["state.json", "config.json"] {
+        if let Err(e) = std::fs::remove_file(sync_dir().join(f)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e).with_context(|| format!("couldn't remove {}", sync_dir().join(f).display()));
+            }
+        }
     }
     Ok(())
 }
@@ -345,8 +360,10 @@ pub struct PassReport {
 /// One sync pass: export this Mac's meetings, import the other devices'.
 pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassReport> {
     let mut st: SyncState = load("state.json")?;
-    if st.clock.device.is_empty() {
-        st.clock = Clock::new(&cfg.device_id);
+    if st.clock.device != cfg.device_id {
+        // Never set up, or left over from an earlier setup: the old clock would keep writing
+        // records under the old device id, and the old field state belongs to that setup.
+        st = SyncState { clock: Clock::new(&cfg.device_id), ..Default::default() };
     }
     let (remote, problems) = vault.read_records(&cfg.device_id)?;
     let mut ids: Vec<String> = store
