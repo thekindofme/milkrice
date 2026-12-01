@@ -529,7 +529,8 @@ pub fn usage_bytes() -> u64 {
         .sum()
 }
 
-#[cfg(test)]
+// The recorder encodes and decodes with macOS's afconvert.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
