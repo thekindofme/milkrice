@@ -35,6 +35,8 @@ pub struct AudioRecorder {
     /// Per-side loudness outline, built while writing (the file itself mixes the sides).
     peaks: Peaks,
     peak_acc: (f64, f64, usize),
+    /// First write error (e.g. disk full): writing stops and `finish` reports it.
+    failed: Option<String>,
 }
 
 /// Stereo placement of each side: (left gain, right gain). Both voices in both speakers, you a
@@ -111,8 +113,9 @@ impl AudioRecorder {
             mic_frame: vec![0.0; FRAME],
             sys_frame: vec![0.0; FRAME],
             cleaned: vec![0.0; FRAME],
-            peaks: Peaks { step_ms: PEAK_STEP_MS, mic: Vec::new(), call: Vec::new() },
+            peaks: Peaks { step_ms: PEAK_STEP_MS, mic: Vec::new(), call: Vec::new(), layout: LAYOUT_MIX.into(), sides: true },
             peak_acc: (0.0, 0.0, 0),
+            failed: None,
         })
     }
 
@@ -166,8 +169,16 @@ impl AudioRecorder {
             }
             let (a, b, n) = &mut self.peak_acc;
             for (m, c) in left.iter().zip(&self.sys_frame) {
-                let _ = self.out.write_sample(to_i16(m * MIC_PAN.0 + c * CALL_PAN.0));
-                let _ = self.out.write_sample(to_i16(m * MIC_PAN.1 + c * CALL_PAN.1));
+                if self.failed.is_none() {
+                    let w = self
+                        .out
+                        .write_sample(to_i16(m * MIC_PAN.0 + c * CALL_PAN.0))
+                        .and_then(|_| self.out.write_sample(to_i16(m * MIC_PAN.1 + c * CALL_PAN.1)));
+                    if let Err(e) = w {
+                        log::warn!("audio recording stopped growing: {e}");
+                        self.failed = Some(e.to_string());
+                    }
+                }
                 *a += (*m as f64).powi(2);
                 *b += (*c as f64).powi(2);
             }
@@ -207,15 +218,20 @@ impl AudioRecorder {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if ok && m4a.is_file() {
+        let saved = if ok && m4a.is_file() {
             let _ = std::fs::remove_file(&raw);
-            Ok(m4a)
+            m4a
         } else {
             log::warn!("AAC encoding unavailable; keeping WAV recording");
             let wav = self.base.with_extension("wav");
             std::fs::rename(&raw, &wav)?;
-            Ok(wav)
+            wav
+        };
+        // What was written is kept, but the caller hears that the end is missing.
+        if let Some(e) = self.failed {
+            anyhow::bail!("recording is incomplete ({e}); kept what was saved at {}", saved.display());
         }
+        Ok(saved)
     }
 }
 
@@ -239,7 +255,7 @@ fn recordings_in(dir: &Path) -> Vec<(u64, PathBuf)> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("m4a") | Some("wav")))
-        .filter(|p| ![".rec.wav", ".mic.wav", ".sys.wav"].iter().any(|x| p.to_string_lossy().ends_with(x)))
+        .filter(|p| ![".rec.wav", ".mic.wav", ".sys.wav", ".remix.tmp.wav", ".remix.src.wav", ".remix.wav", ".peaks.tmp.wav"].iter().any(|x| p.to_string_lossy().ends_with(x)))
         .filter_map(|p| p.file_stem()?.to_str()?.parse::<u64>().ok().map(|o| (o, p.clone())))
         .collect();
     v.sort_by_key(|x| x.0);
@@ -253,7 +269,25 @@ pub struct Peaks {
     pub step_ms: u32,
     pub mic: Vec<u8>,
     pub call: Vec<u8>,
+    /// How the audio file next to it is laid out: `mix` (both voices in both channels, current)
+    /// or `split` (mic left, call right: recordings made before December 2026).
+    #[serde(default = "split_layout")]
+    pub layout: String,
+    /// False when the sides couldn't be told apart (outline taken from a mixed file): `mic`
+    /// and `call` then both hold the overall loudness.
+    #[serde(default = "yes")]
+    pub sides: bool,
 }
+
+fn split_layout() -> String {
+    "split".into()
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub const LAYOUT_MIX: &str = "mix";
 
 pub const PEAK_STEP_MS: u32 = 100;
 /// Decode rate for the outline: plenty for loudness, and fast to decode.
@@ -267,29 +301,45 @@ fn level(sum_sq: f64, n: usize) -> u8 {
     (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Outline of the recording at `path`, cached next to it (`<offset>.peaks.json`).
+fn read_peaks_cache(path: &Path) -> Option<Peaks> {
+    let b = std::fs::read(path.with_extension("peaks.json")).ok()?;
+    serde_json::from_slice::<Peaks>(&b).ok().filter(|p| p.step_ms == PEAK_STEP_MS)
+}
+
+/// Outline of the recording at `path`, cached next to it (`<offset>.peaks.json`). Recordings
+/// write their own (with both sides); without one the file is decoded once, and since a
+/// current file mixes both voices, only the overall loudness can be recovered.
 pub fn peaks(path: &Path) -> Result<Peaks> {
-    let cache = path.with_extension("peaks.json");
-    if let Ok(p) = std::fs::read(&cache).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Peaks>(&b)?)) {
-        if p.step_ms == PEAK_STEP_MS {
-            return Ok(p);
-        }
+    if let Some(p) = read_peaks_cache(path) {
+        return Ok(p);
     }
+    let p = decode_peaks(path, false)?;
+    let _ = std::fs::write(path.with_extension("peaks.json"), serde_json::to_vec(&p)?);
+    Ok(p)
+}
+
+/// Decode `path` at 8 kHz into an outline: per side when `split` (left = mic, right = call),
+/// otherwise overall loudness in both.
+fn decode_peaks(path: &Path, split: bool) -> Result<Peaks> {
     let tmp = path.with_extension("peaks.tmp.wav");
-    let ok = std::process::Command::new("/usr/bin/afconvert")
-        .args(["-f", "WAVE", "-d", &format!("LEI16@{PEAK_RATE}")])
-        .arg(path)
-        .arg(&tmp)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    anyhow::ensure!(ok, "could not decode {}", path.display());
+    decode_to_wav(path, &tmp, Some(PEAK_RATE))?;
     let result = (|| {
         let mut r = hound::WavReader::open(&tmp)?;
         let ch = r.spec().channels.max(1) as usize;
         let step = (r.spec().sample_rate as u64 * PEAK_STEP_MS as u64 / 1000) as usize * ch;
-        let mut p = Peaks { step_ms: PEAK_STEP_MS, mic: Vec::new(), call: Vec::new() };
+        let layout = if split { "split".to_string() } else { LAYOUT_MIX.to_string() };
+        let mut p = Peaks { step_ms: PEAK_STEP_MS, mic: Vec::new(), call: Vec::new(), layout, sides: split };
         let (mut a, mut b, mut n) = (0f64, 0f64, 0usize);
+        let mut push = |p: &mut Peaks, a: f64, b: f64, n: usize| {
+            if split && ch > 1 {
+                p.mic.push(level(a, n));
+                p.call.push(level(b, n));
+            } else {
+                let both = level((a + b) / ch.min(2) as f64, n);
+                p.mic.push(both);
+                p.call.push(both);
+            }
+        };
         for (i, s) in r.samples::<i16>().enumerate() {
             let v = s? as f64 / 32768.0;
             if i % ch == 0 {
@@ -299,21 +349,110 @@ pub fn peaks(path: &Path) -> Result<Peaks> {
                 b += v * v;
             }
             if (i + 1) % step == 0 {
-                p.mic.push(level(a, n));
-                p.call.push(if ch > 1 { level(b, n) } else { 0 });
+                push(&mut p, a, b, n);
                 (a, b, n) = (0.0, 0.0, 0);
             }
         }
         if n > 0 {
-            p.mic.push(level(a, n));
-            p.call.push(if ch > 1 { level(b, n) } else { 0 });
+            push(&mut p, a, b, n);
         }
         Ok::<_, anyhow::Error>(p)
     })();
     let _ = std::fs::remove_file(&tmp);
-    let p = result?;
-    let _ = std::fs::write(&cache, serde_json::to_vec(&p)?);
-    Ok(p)
+    result
+}
+
+/// Decode any recording to 16-bit WAV (optionally resampled) with the system's converter.
+fn decode_to_wav(src: &Path, dst: &Path, rate: Option<u32>) -> Result<()> {
+    let fmt = match rate {
+        Some(r) => format!("LEI16@{r}"),
+        None => "LEI16".into(),
+    };
+    let ok = std::process::Command::new("/usr/bin/afconvert")
+        .args(["-f", "WAVE", "-d", &fmt])
+        .arg(src)
+        .arg(dst)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    anyhow::ensure!(ok, "could not decode {}", src.display());
+    Ok(())
+}
+
+/// Convert a recording made with you on the left channel and the call on the right into the
+/// current layout (both voices in both channels), keeping the original next to it as
+/// `<offset>.split.<ext>`. Writes the per-side outline first, while the sides are still apart.
+/// Returns false when the file already has the current layout.
+pub fn remix_split_recording(path: &Path) -> Result<bool> {
+    if read_peaks_cache(path).is_some_and(|p| p.layout == LAYOUT_MIX) {
+        return Ok(false);
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4a").to_string();
+    let backup = path.with_extension(format!("split.{ext}"));
+    anyhow::ensure!(!backup.exists(), "{} already exists", backup.display());
+    let mut outline = decode_peaks(path, true)?;
+    let wav = path.with_extension("remix.src.wav");
+    let mixed = path.with_extension("remix.tmp.wav");
+    let result = (|| {
+        decode_to_wav(path, &wav, None)?;
+        let mut r = hound::WavReader::open(&wav)?;
+        let spec = r.spec();
+        anyhow::ensure!(spec.channels == 2, "not a two-channel recording");
+        let mut w = hound::WavWriter::create(&mixed, spec)?;
+        let mut it = r.samples::<i16>();
+        while let (Some(l), Some(rr)) = (it.next(), it.next()) {
+            let (m, c) = (l? as f32 / 32768.0, rr? as f32 / 32768.0);
+            w.write_sample(to_i16(m * MIC_PAN.0 + c * CALL_PAN.0))?;
+            w.write_sample(to_i16(m * MIC_PAN.1 + c * CALL_PAN.1))?;
+        }
+        w.finalize()?;
+        // Keep the original's quality class: old 16 kHz files were 64 kbps.
+        let bitrate = if spec.sample_rate >= 44_100 { AAC_BITRATE } else { "64000" };
+        let out = path.with_extension(format!("remix.{ext}"));
+        let ok = if ext == "m4a" {
+            std::process::Command::new("/usr/bin/afconvert")
+                .args(["-f", "m4af", "-d", "aac", "-b", bitrate])
+                .arg(&mixed)
+                .arg(&out)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            std::fs::copy(&mixed, &out).is_ok()
+        };
+        anyhow::ensure!(ok && out.is_file(), "encoding the remix failed");
+        // Keep the file's date so retention still counts from when it was recorded.
+        if let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) {
+            if let Ok(f) = std::fs::File::options().write(true).open(&out) {
+                let _ = f.set_modified(t);
+            }
+        }
+        std::fs::rename(path, &backup)?;
+        std::fs::rename(&out, path)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&wav);
+    let _ = std::fs::remove_file(&mixed);
+    result?;
+    outline.layout = LAYOUT_MIX.into();
+    std::fs::write(path.with_extension("peaks.json"), serde_json::to_vec(&outline)?)?;
+    Ok(true)
+}
+
+/// Bring every kept recording to the current layout (see `remix_split_recording`). Returns how
+/// many were converted.
+pub fn remix_all_split_recordings() -> usize {
+    let mut n = 0;
+    for meeting in std::fs::read_dir(crate::paths::audio_dir()).into_iter().flatten().filter_map(|e| e.ok()) {
+        for (_, p) in recordings_in(&meeting.path()) {
+            match remix_split_recording(&p) {
+                Ok(true) => n += 1,
+                Ok(false) => {}
+                Err(e) => log::warn!("converting {}: {e:#}", p.display()),
+            }
+        }
+    }
+    n
 }
 
 pub fn delete_recordings(meeting_id: &str) -> Result<()> {
@@ -441,6 +580,32 @@ mod tests {
         // The loud part lands in the last second, not right after the first.
         assert!(rms(&mic[sec + sec / 4..2 * sec - sec / 4]) < 0.05, "gap was not kept");
         assert!(rms(&mic[2 * sec + sec / 4..3 * sec - sec / 4]) > 0.3, "loud part misplaced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording from before the both-speakers layout is converted, and its original kept.
+    #[test]
+    fn converts_split_recordings_and_keeps_the_original() {
+        let dir = std::env::temp_dir().join(format!("milkrice-rec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("0.wav");
+        let mut w = hound::WavWriter::create(&path, hound::WavSpec { channels: 2, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int }).unwrap();
+        for i in 0..32_000 {
+            // Mic on the left for the first second, call on the right for the second.
+            let v = ((i as f32 * 0.07).sin() * 0.5 * 32767.0) as i16;
+            w.write_sample(if i < 16_000 { v } else { 0 }).unwrap();
+            w.write_sample(if i >= 16_000 { v } else { 0 }).unwrap();
+        }
+        w.finalize().unwrap();
+        assert!(remix_split_recording(&path).unwrap());
+        assert!(dir.join("0.split.wav").is_file(), "original not kept");
+        assert_eq!(recordings_in(&dir).len(), 1, "the backup must not be listed as a recording");
+        let p = peaks(&path).unwrap();
+        assert_eq!(p.layout, LAYOUT_MIX);
+        assert!(p.sides && p.mic[5] > 150 && p.call[5] < 50 && p.call[15] > 150 && p.mic[15] < 50, "{p:?}");
+        let (l, r) = read_stereo(&path);
+        assert!(rms(&r[2000..14000]) > 0.1 && rms(&l[18000..30000]) > 0.1, "voices not in both channels");
+        assert!(!remix_split_recording(&path).unwrap(), "converted twice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

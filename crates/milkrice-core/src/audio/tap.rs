@@ -6,13 +6,16 @@
 //! device's native rate, with no video stream behind it. Milkrice's own process is excluded.
 //!
 //! The tap needs the "System Audio Recording" permission (TCC service kTCCServiceAudioCapture).
-//! Without it macOS delivers silence rather than an error, so `start` refuses to run when the
-//! permission is known to be denied and the caller falls back to ScreenCaptureKit.
-use super::resample::{downmix_interleaved, downmix_planar, Mono16k};
+//! Without it macOS delivers silence rather than an error, so `start` only runs once the
+//! permission is granted and the caller falls back to ScreenCaptureKit until then. The app asks
+//! for it at launch (`request_permission`), outside any recording.
+use super::resample::Mono16k;
 use super::CaptureHandle;
 use crate::types::{AudioFrame, AudioSource};
 use anyhow::{anyhow, bail, Result};
 use crossbeam_channel::{bounded, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::AnyThread;
@@ -109,9 +112,10 @@ const TRANSLATE_PID_TO_PROCESS: u32 = fourcc(b"id2p");
 const TAP_FORMAT: u32 = fourcc(b"tfmt");
 const FORMAT_LINEAR_PCM: u32 = fourcc(b"lpcm");
 const FLAG_IS_FLOAT: u32 = 1;
+const FLAG_NON_INTERLEAVED: u32 = 1 << 5;
 
 /// With the aggregate device running, buffers arrive every few ms even in silence: a longer
-/// gap means the device went away.
+/// gap means the device went away and the tap is rebuilt.
 const IO_STALL: Duration = Duration::from_secs(2);
 
 fn get<T: Copy>(object: ObjectId, selector: u32, qualifier: Option<&u32>, mut value: T) -> Result<T> {
@@ -161,6 +165,17 @@ fn dict(entries: &[(&CStr, &AnyObject)]) -> Retained<NSDictionary<NSString, AnyO
     NSDictionary::from_slices(&key_refs, &values)
 }
 
+/// State the real-time IO callback works with. Nothing in it allocates or locks.
+struct Client {
+    ring: rtrb::Producer<f32>,
+    /// Mono samples that didn't fit in the ring; the worker puts silence in their place so the
+    /// call side keeps its length.
+    dropped: Arc<AtomicU64>,
+    /// The tap's buffers are the last ones in the aggregate's input list (an output device with
+    /// its own inputs, such as AirPods, contributes buffers before them).
+    tap_buffers: usize,
+}
+
 /// Owns everything Core Audio created, torn down in reverse order.
 struct Tap {
     tap: ObjectId,
@@ -168,15 +183,18 @@ struct Tap {
     proc_id: IOProcId,
     started: bool,
     /// Boxed so the IO callback's pointer stays put; freed only after the IOProc is destroyed.
-    client: *mut Sender<Vec<f32>>,
+    client: *mut Client,
 }
 
-// SAFETY: the raw ids are plain integers / opaque handles that Core Audio accepts from any thread.
+// SAFETY: the raw ids are plain integers / opaque handles that Core Audio accepts from any thread,
+// and `client` is only touched by the IO callback until `drop` has stopped it.
 unsafe impl Send for Tap {}
 
 impl Drop for Tap {
     fn drop(&mut self) {
         // SAFETY: each id was created by the matching Create call and is destroyed once.
+        // AudioDeviceStop is synchronous off the IO thread, so the callback is done with
+        // `client` before it is freed.
         unsafe {
             if self.started {
                 AudioDeviceStop(self.aggregate, self.proc_id);
@@ -197,7 +215,8 @@ impl Drop for Tap {
     }
 }
 
-/// Real-time IO callback: downmix to mono and hand off. Resampling happens on a worker thread.
+/// Real-time IO callback: downmix the tap's buffers to mono straight into the ring buffer. No
+/// allocation, no locks, no thread wake-ups; the worker polls the ring.
 unsafe extern "C" fn io_proc(
     _device: ObjectId,
     _now: *const c_void,
@@ -210,33 +229,59 @@ unsafe extern "C" fn io_proc(
     if input.is_null() || client.is_null() {
         return 0;
     }
-    let tx = &*(client as *const Sender<Vec<f32>>);
+    let c = &mut *(client as *mut Client);
     let list = &*input;
-    let buffers = std::slice::from_raw_parts(list.buffers.as_ptr(), list.count as usize);
-    let plane = |b: &AudioBuffer| -> &[f32] {
+    let count = list.count as usize;
+    if count < c.tap_buffers || c.tap_buffers == 0 {
+        return 0;
+    }
+    let all = std::slice::from_raw_parts(list.buffers.as_ptr(), count);
+    let tap = &all[count - c.tap_buffers..];
+    let samples = |b: &AudioBuffer| -> &[f32] {
         if b.data.is_null() {
             &[]
         } else {
             std::slice::from_raw_parts(b.data as *const f32, b.byte_size as usize / 4)
         }
     };
-    let mut mono = Vec::new();
-    match buffers {
-        [] => return 0,
-        [one] => downmix_interleaved(plane(one), one.channels.max(1) as usize, &mut mono),
-        many => {
-            let planes: Vec<&[f32]> = many.iter().map(plane).collect();
-            downmix_planar(&planes, &mut mono);
+    let frames;
+    let ok = if let [one] = tap {
+        let ch = one.channels.max(1) as usize;
+        let data = samples(one);
+        frames = data.len() / ch;
+        let inv = 1.0 / ch as f32;
+        match c.ring.write_chunk_uninit(frames) {
+            Ok(chunk) => chunk.fill_from_iter(data.chunks_exact(ch).map(|f| f.iter().sum::<f32>() * inv)) == frames,
+            Err(_) => false,
         }
-    }
-    if !mono.is_empty() {
-        // Never block the IO thread: if the worker is behind, drop this buffer.
-        let _ = tx.try_send(mono);
+    } else {
+        // One mono plane per channel.
+        frames = tap.iter().map(|b| samples(b).len()).min().unwrap_or(0);
+        let inv = 1.0 / tap.len() as f32;
+        match c.ring.write_chunk_uninit(frames) {
+            Ok(chunk) => chunk.fill_from_iter((0..frames).map(|i| tap.iter().map(|b| samples(b)[i]).sum::<f32>() * inv)) == frames,
+            Err(_) => false,
+        }
+    };
+    if !ok {
+        c.dropped.fetch_add(frames as u64, Ordering::Relaxed);
     }
     0
 }
 
-fn create(raw_tx: Sender<Vec<f32>>) -> Result<(Tap, f64, ObjectId)> {
+/// A running tap and what the worker needs to read it.
+struct Running {
+    tap: Tap,
+    ring: rtrb::Consumer<f32>,
+    dropped: Arc<AtomicU64>,
+    rate: f64,
+    output: ObjectId,
+}
+
+/// Two seconds of mono at 48 kHz: plenty of slack for the worker's 10 ms polling.
+const RING: usize = 96_000;
+
+fn create() -> Result<Running> {
     let mut t = Tap { tap: 0, aggregate: 0, proc_id: null_mut(), started: false, client: null_mut() };
 
     let exclude: Vec<Retained<NSNumber>> =
@@ -259,6 +304,7 @@ fn create(raw_tx: Sender<Vec<f32>>) -> Result<(Tap, f64, ObjectId)> {
     if format.format_id != FORMAT_LINEAR_PCM || format.format_flags & FLAG_IS_FLOAT == 0 || format.bits_per_channel != 32 {
         bail!("unexpected tap format (id {:#x}, flags {:#x}, {} bits)", format.format_id, format.format_flags, format.bits_per_channel);
     }
+    let tap_buffers = if format.format_flags & FLAG_NON_INTERLEAVED != 0 { format.channels_per_frame.max(1) as usize } else { 1 };
 
     let output = default_output_device()?;
     let output_uid = device_uid(output)?;
@@ -297,7 +343,9 @@ fn create(raw_tx: Sender<Vec<f32>>) -> Result<(Tap, f64, ObjectId)> {
         bail!("tap reports no sample rate");
     }
 
-    t.client = Box::into_raw(Box::new(raw_tx));
+    let (producer, consumer) = rtrb::RingBuffer::new(RING);
+    let dropped = Arc::new(AtomicU64::new(0));
+    t.client = Box::into_raw(Box::new(Client { ring: producer, dropped: dropped.clone(), tap_buffers }));
     // SAFETY: `io_proc` matches the AudioDeviceIOProc ABI; `t.client` outlives the IOProc.
     let status = unsafe { AudioDeviceCreateIOProcID(t.aggregate, io_proc, t.client as *mut c_void, &mut t.proc_id) };
     if status != 0 || t.proc_id.is_null() {
@@ -310,75 +358,135 @@ fn create(raw_tx: Sender<Vec<f32>>) -> Result<(Tap, f64, ObjectId)> {
     }
     t.started = true;
     log::info!(
-        "call audio tap: {} ch @ {rate} Hz (tap format {} Hz), output '{}'",
+        "call audio tap: {} ch @ {rate} Hz (tap format {} Hz, {} buffer(s)), output '{}'",
         format.channels_per_frame,
         format.sample_rate,
+        tap_buffers,
         output_uid
     );
-    Ok((t, rate, output))
+    Ok(Running { tap: t, ring: consumer, dropped, rate, output })
 }
 
-pub fn start(tx: Sender<AudioFrame>, errors: Option<super::CaptureErrors>) -> Result<CaptureHandle> {
-    if permission() == TapPermission::Denied {
-        bail!("System Audio Recording permission denied");
+pub fn start(tx: Sender<AudioFrame>, errors: Option<super::CaptureErrors>, hires: bool) -> Result<CaptureHandle> {
+    // Without the permission macOS hands the tap silence, not an error: only use it once
+    // granted, so ScreenCaptureKit (granted separately) keeps working meanwhile.
+    match permission() {
+        TapPermission::Granted => {}
+        p => bail!("System Audio Recording permission not granted ({p:?})"),
     }
-    let (raw_tx, raw_rx) = bounded::<Vec<f32>>(256);
-    let (tap, rate, output) = create(raw_tx)?;
-    let mut resampler = Mono16k::new(rate.round() as u32)?;
-
+    let first = create()?;
     let (stop_tx, stop_rx) = bounded::<()>(1);
     let worker = std::thread::Builder::new().name("milkrice-tap".into()).spawn(move || {
-        let mut reported = false;
-        let mut last_check = Instant::now();
-        let mut last_buffer = Instant::now();
-        let mut report = |why: String| {
-            if !reported {
-                reported = true;
-                log::warn!("call audio tap: {why}");
-                if let Some(e) = errors.as_ref() {
-                    let _ = e.try_send((AudioSource::System, why));
-                }
+        let mut run = first;
+        let mut resampler = match Mono16k::with_hires(run.rate.round() as u32, hires) {
+            Ok(r) => r,
+            Err(e) => {
+                log::error!("call audio tap: {e:#}");
+                return;
             }
         };
+        let mut buf: Vec<f32> = Vec::with_capacity(RING);
+        // Rebuilds in a row that didn't bring audio back.
+        let mut stall_rebuilds = 0;
+        let mut last_data = Instant::now();
+        let mut last_check = Instant::now();
+        // Hand samples on; false once the session has gone.
+        let forward = |resampler: &mut Mono16k, samples: &[f32]| {
+            let mut open = true;
+            resampler.push(samples, |samples, hires| {
+                if open && tx.send(AudioFrame { source: AudioSource::System, samples, hires }).is_err() {
+                    open = false;
+                }
+            });
+            open
+        };
         loop {
-            if stop_rx.try_recv().is_ok() {
+            match stop_rx.recv_timeout(Duration::from_millis(10)) {
+                Err(RecvTimeoutError::Timeout) => {}
+                _ => break,
+            }
+            buf.clear();
+            let lost = run.dropped.swap(0, Ordering::Relaxed) as usize;
+            if lost > 0 {
+                log::debug!("call audio tap: {lost} samples dropped, filled with silence");
+                buf.resize(lost, 0.0);
+            }
+            let n = run.ring.slots();
+            if let Ok(chunk) = run.ring.read_chunk(n) {
+                let (a, b) = chunk.as_slices();
+                buf.extend_from_slice(a);
+                buf.extend_from_slice(b);
+                chunk.commit_all();
+            }
+            if n > 0 {
+                last_data = Instant::now();
+                stall_rebuilds = 0;
+            }
+            if !buf.is_empty() && !forward(&mut resampler, &buf) {
                 break;
             }
-            match raw_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(mono) => {
-                    last_buffer = Instant::now();
-                    let mut closed = false;
-                    resampler.push(&mono, |samples, hires| {
-                        if !closed && tx.send(AudioFrame { source: AudioSource::System, samples, hires }).is_err() {
-                            closed = true;
+            // The aggregate is clocked by the output device it was built on, and stops if that
+            // device goes away: rebuild it in place when the default output changes (AirPods
+            // connected) or buffers stop, filling the switch-over with silence.
+            let changed = last_check.elapsed() > Duration::from_secs(1) && {
+                last_check = Instant::now();
+                default_output_device().ok().is_some_and(|d| d != run.output)
+            };
+            let stalled = last_data.elapsed() > IO_STALL;
+            if !(changed || stalled) {
+                continue;
+            }
+            let why = if changed { "output device changed" } else { "audio buffers stopped" };
+            if stalled {
+                stall_rebuilds += 1;
+                if stall_rebuilds > 3 {
+                    log::warn!("call audio tap: {why} and rebuilding didn't help");
+                    if let Some(errs) = errors.as_ref() {
+                        let _ = errs.try_send((AudioSource::System, why.to_string()));
+                    }
+                    break;
+                }
+            }
+            let began = Instant::now();
+            let old_rate = run.rate;
+            drop(std::mem::replace(&mut run.tap, Tap { tap: 0, aggregate: 0, proc_id: null_mut(), started: false, client: null_mut() }));
+            match create() {
+                Ok(new) => {
+                    log::info!("call audio tap rebuilt ({why})");
+                    run = new;
+                    if run.rate != old_rate {
+                        match Mono16k::with_hires(run.rate.round() as u32, hires) {
+                            Ok(r) => resampler = r,
+                            Err(e) => {
+                                log::error!("call audio tap: {e:#}");
+                                break;
+                            }
                         }
-                    });
-                    if closed {
+                    }
+                    let gap = if stalled { IO_STALL } else { began.elapsed() };
+                    let silence = vec![0.0; (gap.as_secs_f64() * run.rate) as usize];
+                    if !forward(&mut resampler, &silence) {
                         break;
                     }
+                    last_data = Instant::now();
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            if last_buffer.elapsed() > IO_STALL {
-                report(format!("no audio buffers for {} s", IO_STALL.as_secs()));
-            }
-            // The aggregate is clocked by the output device it was built on: rebuild it when
-            // the default output changes (e.g. AirPods connected).
-            if last_check.elapsed() > Duration::from_secs(1) {
-                last_check = Instant::now();
-                if default_output_device().ok().is_some_and(|d| d != output) {
-                    report("output device changed".into());
+                Err(e) => {
+                    // Give up on this capture: the session restarts it (or falls back).
+                    log::warn!("call audio tap: {why}, rebuilding failed: {e:#}");
+                    if let Some(errs) = errors.as_ref() {
+                        let _ = errs.try_send((AudioSource::System, format!("{why}: {e}")));
+                    }
+                    break;
                 }
             }
         }
+        // Stopping the tap here guarantees the IO callback is done before its ring is freed.
+        drop(run);
     })?;
     log::info!("system audio capture started (process tap)");
 
     Ok(CaptureHandle::new(move || {
         let _ = stop_tx.try_send(());
-        // Stopping first guarantees the IO callback no longer runs when the sender is freed.
-        drop(tap);
         let _ = worker.join();
     }))
 }

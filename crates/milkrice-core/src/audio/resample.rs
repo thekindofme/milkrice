@@ -79,8 +79,8 @@ impl Stream {
     }
 }
 
-/// Streaming mono resampler to 16 kHz that emits fixed-size blocks, plus (while a recording
-/// is kept, see `super::set_keep_recording_audio`) a 48 kHz copy for the audio file.
+/// Streaming mono resampler to 16 kHz that emits fixed-size blocks, plus (`hires`, while a
+/// recording is kept) a 48 kHz copy for the audio file.
 pub struct Mono16k {
     rate: u32,
     asr: Stream,
@@ -89,8 +89,9 @@ pub struct Mono16k {
 }
 
 impl Mono16k {
+    #[cfg(test)]
     pub fn new(input_rate: u32) -> Result<Self> {
-        Self::with_hires(input_rate, super::keep_recording_audio())
+        Self::with_hires(input_rate, false)
     }
 
     pub fn with_hires(input_rate: u32, hires: bool) -> Result<Self> {

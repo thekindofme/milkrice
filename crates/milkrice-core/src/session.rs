@@ -116,6 +116,8 @@ struct Restarter {
     err_tx: CaptureErrors,
     err_rx: Receiver<(AudioSource, String)>,
     mic_device: Option<String>,
+    /// Captures also deliver 48 kHz audio for a kept recording.
+    hires: bool,
     captures: Arc<Mutex<Captures>>,
     stopping: Arc<AtomicBool>,
 }
@@ -124,16 +126,16 @@ impl Restarter {
     fn restart(&self, source: AudioSource) -> Result<()> {
         let new = match source {
             AudioSource::Mic => {
-                match audio::start_mic_watched(self.mic_device.clone(), self.frame_tx.clone(), self.err_tx.clone()) {
+                match audio::start_mic_watched(self.mic_device.clone(), self.frame_tx.clone(), self.err_tx.clone(), self.hires) {
                     Ok(h) => h,
                     Err(e) if self.mic_device.is_some() => {
                         log::warn!("restarting the chosen mic failed ({e:#}); trying the system default");
-                        audio::start_mic_watched(None, self.frame_tx.clone(), self.err_tx.clone())?
+                        audio::start_mic_watched(None, self.frame_tx.clone(), self.err_tx.clone(), self.hires)?
                     }
                     Err(e) => return Err(e),
                 }
             }
-            AudioSource::System => audio::start_system_watched(self.frame_tx.clone(), self.err_tx.clone())?,
+            AudioSource::System => audio::start_system_watched(self.frame_tx.clone(), self.err_tx.clone(), self.hires)?,
         };
         let old = {
             let mut c = self.captures.lock();
@@ -202,16 +204,16 @@ impl Session {
         sink: Arc<dyn SessionSink>,
     ) -> Result<Self> {
         // Kept recordings get their own 48 kHz stream; transcription-only sessions skip it.
-        audio::set_keep_recording_audio(cfg.record_to.is_some());
+        let hires = cfg.record_to.is_some();
         let (frame_tx, frame_rx) = bounded::<AudioFrame>(512);
         let (err_tx, err_rx) = bounded::<(AudioSource, String)>(16);
         let mut captures = Captures::default();
         if cfg.capture_mic {
-            captures.mic = Some(audio::start_mic_watched(cfg.mic_device.clone(), frame_tx.clone(), err_tx.clone())?);
+            captures.mic = Some(audio::start_mic_watched(cfg.mic_device.clone(), frame_tx.clone(), err_tx.clone(), hires)?);
         }
         let mut system_active = false;
         if cfg.capture_system {
-            match audio::start_system_watched(frame_tx.clone(), err_tx.clone()) {
+            match audio::start_system_watched(frame_tx.clone(), err_tx.clone(), hires) {
                 Ok(h) => {
                     captures.system = Some(h);
                     system_active = true;
@@ -231,6 +233,7 @@ impl Session {
             err_tx,
             err_rx,
             mic_device: cfg.mic_device.clone(),
+            hires,
             captures: captures.clone(),
             stopping: stopping.clone(),
         };

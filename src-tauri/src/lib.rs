@@ -54,7 +54,14 @@ pub fn run() {
                 if n > 0 {
                     log::info!("deleted {n} recordings older than {days} days");
                 }
+                // Older recordings had you on the left channel only and the call on the right:
+                // convert them so both voices play from both speakers (originals kept).
+                let n = milkrice_core::audio_rec::remix_all_split_recordings();
+                if n > 0 {
+                    log::info!("converted {n} recordings to the both-speakers layout");
+                }
             });
+            milkrice_core::audio::ask_call_audio_permission_if_unknown();
             scheduler::spawn(handle.clone());
             sync::spawn(handle.clone());
             // If the app was moved, ~/.local/bin/milkrice may point at the old location: fix it.
