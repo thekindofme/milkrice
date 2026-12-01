@@ -189,15 +189,7 @@ pub fn status() -> Value {
 }
 
 pub fn setup(folder: Option<String>) -> anyhow::Result<Value> {
-    let folder = folder.map(std::path::PathBuf::from);
-    let target = folder.clone().unwrap_or_else(desktop::default_folder);
-    if desktop::folder_has_vault(&target) {
-        anyhow::bail!(
-            "{} already holds a Milkrice vault, probably from another Mac. Choose an empty folder, or delete that folder first if nothing else uses it.",
-            target.display()
-        );
-    }
-    desktop::init(folder)?;
+    desktop::init(folder.map(std::path::PathBuf::from))?;
     wake();
     Ok(status())
 }

@@ -117,7 +117,10 @@ impl Vault {
     /// Create a brand-new vault in an empty folder.
     pub fn create(root: &Path) -> Result<Self> {
         if read_vault_file(root)?.is_some() {
-            bail!("{} already holds a Milkrice vault; pair with it instead", root.display());
+            bail!(
+                "{} already holds a Milkrice vault, probably from another Mac. Choose an empty folder, or delete that folder first if nothing else uses it.",
+                root.display()
+            );
         }
         let v = Self { root: root.into(), vault_id: crypto::random_bytes(), key_id: 1, key: crypto::random_bytes() };
         v.write_vault_file()?;
@@ -207,7 +210,7 @@ impl Vault {
         Ok((out, problems))
     }
 
-    /// This device's own records (to recover meetings it knows but has lost locally).
+    /// True when this device's record for `meeting` exists in the folder (so a missing one is rewritten).
     pub fn own_record_exists(&self, meeting: &str, device: &str) -> bool {
         self.record_path(meeting, device).map(|p| p.exists()).unwrap_or(false)
     }

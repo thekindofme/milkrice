@@ -2851,7 +2851,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "uuid",
- "which",
 ]
 
 [[package]]

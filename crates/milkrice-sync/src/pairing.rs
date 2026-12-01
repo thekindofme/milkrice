@@ -32,7 +32,6 @@ pub struct Pairing {
     invite: Invite,
     pub qr: String,
     req_path: PathBuf,
-    resp_path: PathBuf,
     deadline: Instant,
     pending: Option<(Derived, DeviceCard)>,
 }
@@ -90,8 +89,7 @@ impl Pairing {
         let invite = Invite { vault_id: vault.vault_id, session: crypto::random_bytes(), mac_pub: pair::public_key(&secret) };
         let qr = invite.to_qr();
         let req_path = vault.pair_dir().join(format!("{}.req", invite.session_hex()));
-        let resp_path = vault.pair_dir().join(format!("{}.resp", invite.session_hex()));
-        Self { secret, invite, qr, req_path, resp_path, deadline: Instant::now() + ttl, pending: None }
+        Self { secret, invite, qr, req_path, deadline: Instant::now() + ttl, pending: None }
     }
 
     pub fn invite(&self) -> &Invite {
@@ -137,9 +135,6 @@ impl Pairing {
     /// Give up (or the codes didn't match): nothing is shared.
     pub fn cancel(&self) {
         let _ = std::fs::remove_file(&self.req_path);
-        if self.pending.is_none() {
-            let _ = std::fs::remove_file(&self.resp_path);
-        }
     }
 }
 
