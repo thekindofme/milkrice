@@ -102,12 +102,25 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// Start of a calendar day on this Mac. A date has no time zone (RFC 5545 3.3.4), and the rrule
+/// crate expands all-day series at local midnight, so one-off all-day events must use it too or
+/// they land on the previous day west of UTC.
+fn local_midnight(d: NaiveDate) -> Option<DateTime<Utc>> {
+    let n = d.and_hms_opt(0, 0, 0)?;
+    // Where DST starts at midnight that time doesn't exist; the day starts an hour later.
+    chrono::Local
+        .from_local_datetime(&n)
+        .earliest()
+        .or_else(|| chrono::Local.from_local_datetime(&(n + chrono::Duration::hours(1))).earliest())
+        .map(|t| t.with_timezone(&Utc))
+}
+
 /// Parse DTSTART/DTEND-style values into UTC. Returns (instant, all_day).
 fn parse_dt(p: &Prop) -> Option<(DateTime<Utc>, bool)> {
     let v = p.value.trim();
     if p.params.get("VALUE").map(|v| v == "DATE").unwrap_or(false) || v.len() == 8 {
         let d = NaiveDate::parse_from_str(v, "%Y%m%d").ok()?;
-        return Some((Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?), true));
+        return Some((local_midnight(d)?, true));
     }
     if let Some(z) = v.strip_suffix('Z') {
         let n = NaiveDateTime::parse_from_str(z, "%Y%m%dT%H%M%S").ok()?;
@@ -316,11 +329,25 @@ pub fn parse(text: &str, calendar_name: &str, owner_email: Option<&str>, from: D
         }
         let Some((start, all_day)) = e.start else { continue };
         let dur = e.end.map(|(end, _)| end - start).unwrap_or_else(|| chrono::Duration::minutes(if all_day { 1440 } else { 30 }));
+        // All-day events last whole days, which aren't 24 hours across a DST change.
+        let days = all_day.then(|| (dur.num_hours() as f64 / 24.0).round().max(1.0) as u64);
+        let is_series = e.recurrence_id.is_none();
         for occ in occurrences(e, from, to) {
-            let inst = overrides.get(&(e.uid.clone(), occ.timestamp())).copied().unwrap_or(e);
+            // A lone occurrence is its own instance. Looking it up could match another lone
+            // occurrence of the same series whose RECURRENCE-ID equals this one's start.
+            let inst = if is_series { overrides.get(&(e.uid.clone(), occ.timestamp())).copied().unwrap_or(e) } else { e };
             let (s, ad) = inst.start.unwrap_or((occ, all_day));
             let s = if std::ptr::eq(inst, e) { occ } else { s };
-            let en = inst.end.map(|x| x.0).filter(|_| !std::ptr::eq(inst, e)).unwrap_or(s + dur);
+            let own_end = match days {
+                Some(n) => s
+                    .with_timezone(&chrono::Local)
+                    .date_naive()
+                    .checked_add_days(chrono::Days::new(n))
+                    .and_then(local_midnight)
+                    .unwrap_or(s + dur),
+                None => s + dur,
+            };
+            let en = inst.end.map(|x| x.0).filter(|_| !std::ptr::eq(inst, e)).unwrap_or(own_end);
             if inst.cancelled || inst.declined_by_owner || en <= from || s >= to {
                 continue;
             }
@@ -337,7 +364,8 @@ pub fn parse(text: &str, calendar_name: &str, owner_email: Option<&str>, from: D
                 .or_else(|| inst.location.as_deref().and_then(crate::calendar::find_meeting_url))
                 .or_else(|| crate::calendar::find_meeting_url(&inst.description));
             out.push(CalEvent {
-                id: format!("ics:{}@{}", inst.uid, s.timestamp()),
+                // The original occurrence time, not where it was moved to, so the id stays put.
+                id: format!("ics:{}@{}", inst.uid, e.recurrence_id.unwrap_or(occ).timestamp()),
                 title: inst.summary.clone(),
                 start: s,
                 end: en,
@@ -372,6 +400,10 @@ mod tests {
         assert_eq!(pil[0].start, Utc.with_ymd_and_hms(2026, 10, 31, 22, 45, 0).unwrap());
         assert_eq!(pil[1].title, "Pilates (moved)");
         assert_eq!(pil[1].start, Utc.with_ymd_and_hms(2026, 11, 15, 0, 0, 0).unwrap());
+        // The moved one keeps the id of its original time (22:45 UTC on Nov 14), so hiding
+        // just that occurrence survives the move.
+        assert_eq!(pil[1].id, format!("ics:pilates1@{}", Utc.with_ymd_and_hms(2026, 11, 14, 22, 45, 0).unwrap().timestamp()));
+        assert_eq!(pil[0].series_id(), pil[1].series_id());
         assert_eq!(pil[0].meeting_url.as_deref(), Some("https://meet.google.com/abc-defg-hij"));
         assert!(pil[0].attendees.iter().any(|a| a.name == "Ana Lima"));
         assert!(pil[0].attendees.iter().any(|a| a.is_self));
@@ -486,6 +518,11 @@ mod edge_tests {
         let h = get("Public holiday");
         assert!(h.all_day);
         assert_eq!(h.end - h.start, chrono::Duration::days(1));
+        // A date is a calendar day where the user is, not a UTC instant (CI runs this in
+        // several time zones).
+        let day = |t: DateTime<Utc>| t.with_timezone(&chrono::Local).date_naive();
+        assert_eq!(day(h.start), NaiveDate::from_ymd_opt(2026, 11, 26).unwrap());
+        assert_eq!(day(h.end), NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
         // Started before the window but still running: kept.
         let o = get("Team offsite");
         assert!(o.all_day);
@@ -592,6 +629,53 @@ mod edge_tests {
         assert_eq!(evs.len(), 1, "orphan occurrence dropped");
         assert_eq!(evs[0].title, "Guest talk");
         assert_eq!(evs[0].start, utc(2026, 11, 10, 15, 0));
+    }
+
+    #[test]
+    fn two_lone_occurrences_of_one_series_are_both_shown_once() {
+        // The first was moved to 16:00, the very time the second was originally at.
+        let f = feed(&[
+            "UID:foreign-series
+            RECURRENCE-ID:20261110T150000Z
+            SUMMARY:Guest talk
+            DTSTART:20261110T160000Z
+            DTEND:20261110T170000Z",
+            "UID:foreign-series
+            RECURRENCE-ID:20261110T160000Z
+            SUMMARY:Guest talk part two
+            DTSTART:20261111T160000Z
+            DTEND:20261111T170000Z",
+        ]);
+        let evs = parse(&f, "Work", None, utc(2026, 11, 1, 0, 0), utc(2026, 12, 1, 0, 0));
+        let titles: Vec<&str> = evs.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Guest talk", "Guest talk part two"], "{evs:#?}");
+        assert_eq!(evs[0].start, utc(2026, 11, 10, 16, 0));
+        assert_eq!(evs[1].start, utc(2026, 11, 11, 16, 0));
+    }
+
+    #[test]
+    fn moved_occurrence_of_an_all_day_series_replaces_it() {
+        let f = feed(&[
+            "UID:standup-day
+            SUMMARY:Planning day
+            DTSTART;VALUE=DATE:20261102
+            DTEND;VALUE=DATE:20261103
+            RRULE:FREQ=WEEKLY;COUNT=3",
+            "UID:standup-day
+            RECURRENCE-ID;VALUE=DATE:20261109
+            SUMMARY:Planning day (moved)
+            DTSTART;VALUE=DATE:20261110
+            DTEND;VALUE=DATE:20261111",
+        ]);
+        let evs = parse(&f, "Work", None, utc(2026, 11, 1, 0, 0), utc(2026, 12, 1, 0, 0));
+        let days: Vec<(String, NaiveDate)> =
+            evs.iter().map(|e| (e.title.clone(), e.start.with_timezone(&chrono::Local).date_naive())).collect();
+        let d = |m, dd| NaiveDate::from_ymd_opt(2026, m, dd).unwrap();
+        assert_eq!(
+            days,
+            [("Planning day".into(), d(11, 2)), ("Planning day (moved)".into(), d(11, 10)), ("Planning day".into(), d(11, 16))],
+            "{evs:#?}"
+        );
     }
 
     #[test]

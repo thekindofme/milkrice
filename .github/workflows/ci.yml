@@ -48,6 +48,12 @@ jobs:
         run: cargo test -p milkrice-core -p milkrice-sync --all-features
       - name: Test (sync without the desktop feature)
         run: cargo test -p milkrice-sync
+      # Runners are on UTC, where a local-midnight bug can't show. Calendar dates are checked
+      # again west and east of UTC.
+      - name: Test core in other time zones
+        run: |
+          TZ=America/Los_Angeles cargo test -p milkrice-core --lib
+          TZ=Australia/Melbourne cargo test -p milkrice-core --lib
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-machete
