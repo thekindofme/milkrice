@@ -168,24 +168,38 @@ mod tests {
     }
 
     #[test]
-    fn failed_rename_keeps_old_dir() {
+    fn a_file_named_margin_is_not_migrated() {
         let base = tmp();
-        // A regular file named "Margin" is not a directory, so no migration is attempted.
         std::fs::write(base.join("Margin"), "x").unwrap();
         assert_eq!(migrate_legacy_data(&base), Migration::NotNeeded);
-        assert!(base.join("Margin").exists());
-        // Read-only base: the rename fails and the old dir is left in place.
-        let base2 = tmp();
-        std::fs::create_dir_all(base2.join("Margin")).unwrap();
-        std::fs::write(base2.join("Margin/margin.sqlite"), "old").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&base2, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let r = migrate_legacy_data(&base2);
-        std::fs::set_permissions(&base2, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(r, Migration::Failed(_)), "{r:?}");
-        assert!(base2.join("Margin/margin.sqlite").exists());
-        assert!(!base2.join("Milkrice").exists());
+        assert_eq!(std::fs::read_to_string(base.join("Margin")).unwrap(), "x");
+        assert!(!base.join("Milkrice").exists());
         let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn failed_rename_keeps_old_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp();
+        std::fs::create_dir_all(base.join("Margin")).unwrap();
+        std::fs::write(base.join("Margin/margin.sqlite"), "old").unwrap();
+        // Read-only base: the rename fails and the old dir is left in place.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root (as in many CI containers) may write to a read-only folder, so there the rename
+        // can't be made to fail this way.
+        let enforced = std::fs::write(base.join("probe"), "").is_err();
+        if !enforced {
+            let _ = std::fs::remove_file(base.join("probe"));
+        }
+        let r = if enforced { Some(migrate_legacy_data(&base)) } else { None };
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(r) = r {
+            assert!(matches!(r, Migration::Failed(_)), "{r:?}");
+            assert!(base.join("Margin/margin.sqlite").exists());
+            assert!(!base.join("Milkrice").exists());
+        } else {
+            eprintln!("skipped: folder permissions are not enforced for this user");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

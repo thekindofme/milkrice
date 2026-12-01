@@ -215,4 +215,65 @@ mod tests {
         us.extend(v.flush());
         assert!(us.is_empty());
     }
+
+    #[test]
+    fn nonstop_speech_is_split_near_the_maximum_length() {
+        let cfg = VadConfig::default();
+        let limit = cfg.max_utterance_ms + 4_000;
+        let mut v = Vad::new(cfg);
+        let mut audio = vec![0.0005f32; 16_000];
+        audio.extend(tone(30_000, 0.3));
+        let mut us = v.push(&audio);
+        assert_eq!(us.len(), 1, "split while the speaker is still talking");
+        assert!(v.in_speech());
+        us.extend(v.flush());
+        assert_eq!(us.len(), 2);
+        let first_ms = end_ms(&us[0]) - us[0].start_ms;
+        assert!((limit..limit + 2 * MS_PER_FRAME).contains(&first_ms), "{first_ms} ms");
+        // The second chunk picks up where the first ended, and nothing is lost in between.
+        assert!(us[1].start_ms.abs_diff(end_ms(&us[0])) <= 2 * MS_PER_FRAME, "{} vs {}", us[1].start_ms, end_ms(&us[0]));
+        assert!(end_ms(&us[1]).abs_diff(31_000) <= 2 * MS_PER_FRAME, "{}", end_ms(&us[1]));
+    }
+
+    #[test]
+    fn a_pause_after_the_maximum_length_splits_without_waiting_for_the_hangover() {
+        let cfg = VadConfig::default();
+        let max = cfg.max_utterance_ms;
+        let mut v = Vad::new(cfg);
+        let mut audio = vec![0.0005f32; 16_000];
+        audio.extend(tone(max + 1_000, 0.3));
+        // Shorter than the 700 ms hangover: only the length limit can end the utterance here.
+        audio.extend(vec![0.0005; 16 * 90]);
+        let us = v.push(&audio);
+        assert_eq!(us.len(), 1);
+        assert!(!v.in_speech());
+        let len_ms = end_ms(&us[0]) - us[0].start_ms;
+        assert!(len_ms > max && len_ms < max + 4_000, "{len_ms} ms");
+    }
+
+    #[test]
+    fn flush_returns_the_open_utterance() {
+        let mut v = Vad::new(VadConfig::default());
+        let mut audio = vec![0.0005f32; 16_000];
+        audio.extend(tone(2_000, 0.3));
+        // Not a whole number of frames: the tail must not be dropped.
+        audio.extend(tone(10, 0.3));
+        assert!(v.push(&audio).is_empty());
+        assert!(v.in_speech());
+        let u = v.flush().expect("speech in progress");
+        assert!(!v.in_speech());
+        // Starts at the speech onset (1 s) minus the pre-roll.
+        assert!((700..=1_000).contains(&u.start_ms), "{}", u.start_ms);
+        assert_eq!(u.samples.len(), audio.len() - (u.start_ms * 16) as usize);
+        assert!(v.flush().is_none());
+    }
+
+    #[test]
+    fn flush_drops_speech_too_short_to_be_an_utterance() {
+        let mut v = Vad::new(VadConfig::default());
+        let mut audio = vec![0.0005f32; 16_000];
+        audio.extend(tone(120, 0.3));
+        assert!(v.push(&audio).is_empty());
+        assert!(v.flush().is_none());
+    }
 }

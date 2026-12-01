@@ -260,3 +260,38 @@ pub const MODELS: &[ModelSpec] = &[
 pub fn find(id: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().find(|m| m.id == id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_model_is_downloadable_and_unique() {
+        for m in MODELS {
+            // `models` indexes `files[0]` for single-file models and sums sizes for the rest.
+            assert!(!m.files.is_empty(), "{} has no files", m.id);
+            assert_eq!(m.is_dir(), m.engine != Engine::Whisper);
+            if !m.is_dir() {
+                assert_eq!(m.files.len(), 1, "{} is a single-file model", m.id);
+                assert_eq!(m.files[0].name, m.local_name);
+            }
+            for f in m.files {
+                assert!(f.url.starts_with("https://"), "{}", f.url);
+                assert_eq!(f.sha256.len(), 64, "{}", f.name);
+                assert!(f.size > 0);
+            }
+            assert_eq!(MODELS.iter().filter(|o| o.id == m.id).count(), 1, "duplicate id {}", m.id);
+            assert_eq!(MODELS.iter().filter(|o| o.local_name == m.local_name).count(), 1, "duplicate folder {}", m.local_name);
+            assert_eq!(find(m.id).map(|f| f.name), Some(m.name));
+        }
+        assert!(find("nope").is_none());
+    }
+
+    #[test]
+    fn language_labels() {
+        let label = |id: &str| find(id).unwrap().language_label();
+        assert_eq!(label("parakeet-v2"), "English only");
+        assert_eq!(label("parakeet-v3"), "25 languages");
+        assert_eq!(label("whisper-small"), "99 languages");
+    }
+}

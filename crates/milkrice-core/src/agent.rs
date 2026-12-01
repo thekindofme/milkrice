@@ -387,3 +387,128 @@ pub fn search(store: &Store, query: &str, scope: Scope, limit: usize, as_json: b
 }
 
 pub const OVERVIEW: &str = "Milkrice stores meetings locally. Each meeting has three kinds of content, always labelled:\n  NOTES       typed by the user during the meeting (ground truth of what they cared about)\n  AI SUMMARY  written afterwards by an LLM (may contain errors)\n  TRANSCRIPT  local speech-to-text, speaker-labelled; the user's own lines are marked '(user)', other speakers are named or 'Speaker N'\nIDs are 8-char prefixes from `ls`.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::AudioSource;
+
+    #[test]
+    fn since_accepts_hours_days_weeks() {
+        let now = Utc::now();
+        let near = |got: DateTime<Utc>, want: Duration| (now - want - got).num_seconds().abs() < 5;
+        assert!(near(parse_since("24h").unwrap(), Duration::hours(24)));
+        assert!(near(parse_since("7d").unwrap(), Duration::days(7)));
+        assert!(near(parse_since("2w").unwrap(), Duration::weeks(2)));
+    }
+
+    #[test]
+    fn bad_since_is_an_error_never_a_panic() {
+        for bad in ["", "d", "7", "7x", "seven d", "7д", "д", "7日", "🎉", "1.5d", "99999999999999999999d", "9223372036854775807w", "9223372036854775807h"] {
+            assert!(parse_since(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn timestamps_parse_as_seconds_minutes_hours() {
+        assert_eq!(parse_ts("90").unwrap(), 90_000);
+        assert_eq!(parse_ts("12:03").unwrap(), 723_000);
+        assert_eq!(parse_ts("1:02:03").unwrap(), 3_723_000);
+        assert_eq!(parse_ts(" 2 : 05 ").unwrap(), 125_000);
+        for bad in ["", "abc", "1:2:3:4", "-5", "1:", "１２:０３", "12：03", "18446744073709551615", "18446744073709551615:00:00"] {
+            assert!(parse_ts(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn seg(sp: &str, start_ms: u64, text: &str) -> Segment {
+        Segment { id: 0, start_ms, end_ms: start_ms + 900, source: AudioSource::System, speaker: sp.into(), text: text.into() }
+    }
+
+    fn talk() -> (Vec<Segment>, BTreeMap<String, String>) {
+        let segs = vec![
+            seg("me", 0, "Shall we start?"),
+            seg("s1", 1_000, "Yes."),
+            seg("s1", 2_000, "The budget is approved."),
+            seg("me", 60_000, "Great, and the launch?"),
+            seg("s2", 61_000, "Friday."),
+        ];
+        (segs, BTreeMap::from([("s1".to_string(), "Priya".to_string())]))
+    }
+
+    #[test]
+    fn transcript_lines_merge_runs_and_mark_the_user() {
+        let (segs, names) = talk();
+        assert_eq!(
+            transcript_lines(&segs, &names, None, None, None, None, 400),
+            "00:00 Me (user): Shall we start?\n00:01 Priya: Yes. The budget is approved.\n01:00 Me (user): Great, and the launch?\n01:01 Speaker 2: Friday."
+        );
+        assert_eq!(transcript_lines(&[], &names, None, None, None, None, 400), "(no matching lines)");
+    }
+
+    #[test]
+    fn transcript_lines_filter_by_time_speaker_and_text() {
+        let (segs, names) = talk();
+        assert_eq!(transcript_lines(&segs, &names, Some(60_000), None, None, None, 400), "01:00 Me (user): Great, and the launch?\n01:01 Speaker 2: Friday.");
+        assert_eq!(transcript_lines(&segs, &names, None, Some(1_500), None, None, 400), "00:00 Me (user): Shall we start?\n00:01 Priya: Yes.");
+        // By display name or by key, ignoring case.
+        assert_eq!(transcript_lines(&segs, &names, None, None, Some("PRIYA"), None, 400), "00:01 Priya: Yes. The budget is approved.");
+        assert_eq!(transcript_lines(&segs, &names, None, None, Some("s2"), None, 400), "01:01 Speaker 2: Friday.");
+        // The user's two lines aren't adjacent in the meeting, so they stay separate.
+        assert_eq!(transcript_lines(&segs, &names, None, None, Some("me"), None, 400).lines().count(), 2);
+        // Grep matches single segments, not merged runs.
+        assert_eq!(transcript_lines(&segs, &names, None, None, None, Some("BUDGET"), 400), "00:02 Priya: The budget is approved.");
+        assert_eq!(transcript_lines(&segs, &names, None, None, None, Some("pricing"), 400), "(no matching lines)");
+    }
+
+    #[test]
+    fn transcript_lines_say_how_to_continue_past_the_limit() {
+        let (segs, names) = talk();
+        assert_eq!(
+            transcript_lines(&segs, &names, None, None, None, None, 2),
+            "00:00 Me (user): Shall we start?\n00:01 Priya: Yes. The budget is approved.\n… 2 more lines (use --from 01:00)"
+        );
+        assert!(!transcript_lines(&segs, &names, None, None, None, None, 4).contains("more lines"));
+    }
+
+    #[test]
+    fn list_tags_what_each_meeting_holds() {
+        let dir = std::env::temp_dir().join(format!("milkrice-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.sqlite")).unwrap();
+        let attendees = vec![
+            Attendee { name: "Priya Shah".into(), email: None, is_self: false },
+            Attendee { name: "Me Myself".into(), email: None, is_self: true },
+        ];
+        let m = Meeting { id: "abcdef0123456789".into(), title: "Budget".into(), created_at: Utc::now(), status: "done".into(), attendees, ..Default::default() };
+        store.create_meeting(&m).unwrap();
+        store.create_meeting(&Meeting { id: "empty000".into(), created_at: Utc::now() - Duration::days(30), status: "draft".into(), ..Default::default() }).unwrap();
+        store.set_field(&m.id, "notes", "ask about Q3").unwrap();
+        store.set_field(&m.id, "enhanced", "### Decisions").unwrap();
+        for s in talk().0 {
+            store.add_segment(&m.id, &s).unwrap();
+        }
+        let f = store.create_folder("Finance team").unwrap();
+        store.set_meeting_folder(&m.id, &f.id, true).unwrap();
+
+        let out = list(&store, None, None, None, 20, false).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[1].starts_with("abcdef01 "), "{out}");
+        assert!(lines[1].ends_with("Budget · Priya Shah [notes ai tx:5 in:Finance_team]"), "{out}");
+        assert!(lines[2].ends_with("Untitled []"), "{out}");
+
+        let v: Value = serde_json::from_str(&list(&store, None, None, None, 20, true).unwrap()).unwrap();
+        assert_eq!(v[0]["has_notes"], true);
+        assert_eq!(v[0]["has_ai_summary"], true);
+        assert_eq!(v[0]["transcript_lines"], 5);
+        assert_eq!(v[0]["people"], json!(["Priya Shah"]));
+        assert_eq!(v[1]["has_notes"], false);
+        assert_eq!(v[1]["transcript_lines"], 0);
+
+        assert_eq!(list(&store, None, Some(Utc::now() - Duration::days(7)), None, 20, false).unwrap().lines().count(), 2);
+        assert_eq!(list(&store, None, None, Some("finance TEAM"), 20, false).unwrap().lines().count(), 2);
+        assert!(list(&store, None, None, Some("nope"), 20, false).is_err());
+        assert_eq!(list(&store, Some("zzz"), None, None, 20, false).unwrap(), "no meetings");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

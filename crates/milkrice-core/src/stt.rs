@@ -67,3 +67,17 @@ fn clean_text(t: &str) -> String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::clean_text;
+
+    #[test]
+    fn cleans_whitespace_and_silence_hallucinations() {
+        assert_eq!(clean_text("  hello \n  there\t"), "hello there");
+        assert_eq!(clean_text(" [BLANK_AUDIO] "), "");
+        assert_eq!(clean_text("Thanks for watching!"), "");
+        assert_eq!(clean_text("thanks for watching! See you"), "thanks for watching! See you");
+        assert_eq!(clean_text(""), "");
+    }
+}
