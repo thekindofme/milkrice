@@ -7,7 +7,7 @@
 // full referring URL from other sites (only its domain). See site/privacy.html.
 //
 // Query params (all optional): ref or utm_source, utm_medium, utm_campaign, and from
-// (which button on our own site was clicked, e.g. "nav", "hero", "faq", "footer").
+// (which button on our own site was clicked, one of "nav", "hero", "faq", "cta").
 
 const TARGET = 'https://github.com/thekindofme/milkrice/releases/latest';
 const BOTS = /bot|crawl|spider|slurp|preview|fetch|curl|wget|python|headless/i;

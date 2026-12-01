@@ -1,10 +1,10 @@
 # Releasing Milkrice
 
-A pushed `v*` tag runs `.github/workflows/release.yml` on a macOS 14 (arm64) runner. It builds `milkrice-cli`, bundles the app, signs and notarizes it (when the Apple secrets exist), and creates a **draft** GitHub release containing:
+A pushed `v*` tag runs `.github/workflows/release.yml` on GitHub's `macos-latest` (Apple Silicon) runner. It builds `milkrice-cli`, bundles the app, signs and notarizes it (when the Apple secrets exist), and creates a **draft** GitHub release containing:
 
 - `Milkrice_<version>_aarch64.dmg`
-- `Milkrice.app.tar.gz` and `Milkrice.app.tar.gz.sig` (the updater bundle and its signature)
-- `latest.json` (what the in-app updater reads)
+- `Milkrice.app.tar.gz` and `Milkrice.app.tar.gz.sig` (the updater bundle and its signature; only when the updater key secret exists)
+- `latest.json` (what the in-app updater reads; same condition)
 - `SHA256SUMS.txt`
 
 Publishing the draft then triggers `.github/workflows/homebrew.yml`, which updates the cask in `thekindofme/homebrew-tap`.
@@ -30,7 +30,7 @@ Note: the updater reads `releases/latest/download/latest.json`, which only exist
 
 ## Required secrets
 
-Add under the repository's Settings > Secrets and variables > Actions. Everything except the updater key is optional for an unsigned test build.
+Add under the repository's Settings > Secrets and variables > Actions. All of them are optional for an unsigned test build. Without `TAURI_SIGNING_PRIVATE_KEY` the workflow skips the updater bundle and `latest.json`, so a release that existing installs should update to needs it.
 
 | Secret | What it is |
 |---|---|
@@ -79,7 +79,7 @@ Create a fine-grained personal access token (GitHub > Settings > Developer setti
 
 To confirm bundling and updater artifacts without CI (unsigned):
 
-Local builds (`scripts/build-local.sh`) skip updater artifacts via the git-ignored `src-tauri/tauri.local.conf.json` (`"createUpdaterArtifacts": false`), so no secrets are needed. To test updater artifacts too, pull the key from 1Password for that one command:
+Local builds (`scripts/build-local.sh`) skip updater artifacts (`"createUpdaterArtifacts": false`, set by the script or by your git-ignored `src-tauri/tauri.local.conf.json`), so no secrets are needed. To test updater artifacts too, pull the key from 1Password for that one command:
 
 ```bash
 TAURI_SIGNING_PRIVATE_KEY="$(op read "op://Personal/<item-id>/updater-key")" \
