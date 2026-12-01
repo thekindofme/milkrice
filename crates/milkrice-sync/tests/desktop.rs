@@ -148,6 +148,16 @@ fn mac_and_simulated_iphone() {
     let (recs3, _) = phone_vault.read_records("phone").unwrap();
     assert_eq!(recs3["mac-2"][0].fields["deleted"].v, json!(true));
 
+    // 7d. A meeting whose id can't be a file name is reported and skipped; the rest still sync.
+    store
+        .create_meeting(&Meeting { id: "bad/../id".into(), title: "Odd".into(), created_at: now, status: "done".into(), ..Default::default() })
+        .unwrap();
+    store.set_field("mac-1", "notes", "ship v3").unwrap();
+    let r = desktop::sync_pass(&cfg, &mac_vault, &store).expect("one bad id must not abort the pass");
+    assert_eq!(r.exported, 1, "{r:?}");
+    assert!(r.problems.iter().any(|p| p.contains("bad/../id")), "{:?}", r.problems);
+    store.delete_meeting("bad/../id").unwrap();
+
     // 8. A deletion on the phone reaches the Mac.
     fields.insert("deleted".into(), json!(true));
     let out = merge::merge("phone-1", &fields, &mut pstate, &recs["phone-1"], &mut clock, wall());

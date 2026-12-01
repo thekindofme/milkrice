@@ -169,19 +169,15 @@ fn render_front_matter(m: &Meeting, opts: &ExportOptions) -> String {
 /// Replace Milkrice's block (and front matter) in an existing note, keeping the user's additions.
 fn merge(existing: &str, front: &str, block: &str) -> String {
     // Milkrice owns the whole front matter (keys the user added there are not kept); the user's
-    // own text lives outside the block.
-    // Notes that came back from another device or tool may use CRLF line endings.
-    let normalized;
-    let existing = if existing.contains("\r\n") {
-        normalized = existing.replace("\r\n", "\n");
-        normalized.as_str()
+    // own text lives outside the block and is kept byte for byte. A note that came back from
+    // another device or tool with CRLF endings gets Milkrice's parts in CRLF too.
+    let crlf = existing.contains("\r\n");
+    let (front, block, nl) = if crlf {
+        (front.replace('\n', "\r\n"), block.replace('\n', "\r\n"), "\r\n")
     } else {
-        existing
+        (front.to_string(), block.to_string(), "\n")
     };
-    let body = existing
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.find("\n---\n").map(|i| &rest[i + 5..]))
-        .unwrap_or(existing);
+    let body = after_front_matter(existing).unwrap_or(existing);
     let found = [(START, END), (LEGACY_START, LEGACY_END)]
         .into_iter()
         .find_map(|(s, e)| match (body.find(s), body.find(e)) {
@@ -195,9 +191,18 @@ fn merge(existing: &str, front: &str, block: &str) -> String {
         }
         None => {
             let extra = body.trim();
-            if extra.is_empty() { format!("{front}{block}") } else { format!("{front}{block}\n{extra}\n") }
+            if extra.is_empty() { format!("{front}{block}") } else { format!("{front}{block}{nl}{extra}{nl}") }
         }
     }
+}
+
+/// The note after its `---` front matter, with LF or CRLF line endings.
+fn after_front_matter(note: &str) -> Option<&str> {
+    let rest = note.strip_prefix("---\n").or_else(|| note.strip_prefix("---\r\n"))?;
+    rest.match_indices("\n---").find_map(|(i, m)| {
+        let tail = &rest[i + m.len()..];
+        tail.strip_prefix('\n').or_else(|| tail.strip_prefix("\r\n"))
+    })
 }
 
 /// Write (or update) a meeting's note. `previous` is the path written last time, so a renamed
@@ -357,6 +362,18 @@ mod edge_tests {
         let out = merge(&existing, "---\nmilkrice_id: abc\n---\n", &format!("{START}\nnew\n{END}\n"));
         assert_eq!(out.matches("milkrice_id").count(), 1, "{out}");
         assert!(out.contains("new") && !out.contains("\nold") && out.contains("mine"), "{out}");
+        // The user's text keeps its CRLF endings, and Milkrice's parts match them.
+        assert!(out.ends_with("\r\nmine\r\n"), "{out:?}");
+        assert!(!out.replace("\r\n", "").contains('\n'), "bare LF in {out:?}");
+        // Merging again is stable.
+        assert_eq!(merge(&out, "---\nmilkrice_id: abc\n---\n", &format!("{START}\nnew\n{END}\n")), out);
+    }
+
+    #[test]
+    fn merge_keeps_a_crlf_note_without_a_block_in_crlf() {
+        let out = merge("my own text\r\nsecond line\r\n", "---\nmilkrice_id: a\n---\n", &format!("{START}\nB\n{END}\n"));
+        assert!(out.contains("my own text\r\nsecond line\r\n"), "{out:?}");
+        assert!(!out.replace("\r\n", "").contains('\n'), "bare LF in {out:?}");
     }
 
     #[test]

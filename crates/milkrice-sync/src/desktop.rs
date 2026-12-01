@@ -384,6 +384,11 @@ pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassRepor
 
     let mut report = PassReport { problems, meetings_from_others: remote.len(), ..Default::default() };
     for id in ids {
+        // Its record could never be written, so one such meeting must not stop the whole pass.
+        if !crate::folder::valid_id(&id) {
+            report.problems.push(format!("meeting {id:?} has an id that can't be synced; skipped"));
+            continue;
+        }
         let known = st.meetings.get(&id).cloned();
         let here_before = store.get_meeting(&id)?.is_some();
         let local = match local_fields(store, &id, known.as_ref(), st.origins.get(&id).map(|s| s.as_str()), st.modes.get(&id).map(|s| s.as_str()))? {
