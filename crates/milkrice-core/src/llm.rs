@@ -211,7 +211,7 @@ pub fn detect() -> Vec<ProviderInfo> {
         model: ollama_model.clone().unwrap_or_default(),
         detail: match (ollama_ok, ollama_model) {
             (true, Some(m)) => format!("Running locally with {m}"),
-            (true, None) => "Ollama is running but has no models pulled".into(),
+            (true, None) => "Ollama is running but has no local models pulled".into(),
             _ => "Fully offline option: install Ollama and pull a model".into(),
         },
     });
@@ -225,8 +225,23 @@ fn ollama_probe() -> (bool, Option<String>) {
     };
     let Ok(r) = client.get("http://127.0.0.1:11434/api/tags").send() else { return (false, None) };
     let v: serde_json::Value = r.json().unwrap_or_default();
-    let model = v["models"].as_array().and_then(|a| a.first()).and_then(|m| m["name"].as_str()).map(String::from);
-    (true, model)
+    (true, first_local_model(&v))
+}
+
+/// Ollama "cloud" models (e.g. `gpt-oss:120b-cloud`) are listed next to local ones but run on
+/// ollama.com, so the transcript would leave the Mac. Never pick one automatically.
+fn is_cloud_model(m: &serde_json::Value) -> bool {
+    let name = m["name"].as_str().or_else(|| m["model"].as_str()).unwrap_or("");
+    name.ends_with("-cloud") || name.ends_with(":cloud") || m.get("remote_host").is_some_and(|h| !h.is_null())
+}
+
+/// The first model from `/api/tags` that runs on this Mac.
+fn first_local_model(tags: &serde_json::Value) -> Option<String> {
+    tags["models"]
+        .as_array()?
+        .iter()
+        .filter(|m| !is_cloud_model(m))
+        .find_map(|m| m["name"].as_str().map(String::from))
 }
 
 /// One-shot completion. `model` empty = provider default.
@@ -263,14 +278,16 @@ pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str) -> 
                 .arg(&out_file)
                 .arg("-");
             let full = format!("{system}\n\n---\n\n{prompt}\n\nRespond with only the requested output. Do not run commands or read files.");
-            run(c, &full, timeout)?;
+            let res = run(c, &full, timeout);
             let text = std::fs::read_to_string(&out_file).unwrap_or_default();
+            // Remove it on failure or timeout too: it can hold part of the notes.
             let _ = std::fs::remove_file(&out_file);
+            res?;
             text
         }
         Provider::Ollama => {
             let client = reqwest::blocking::Client::builder().timeout(timeout).build()?;
-            let m = if model.is_empty() { ollama_probe().1.ok_or_else(|| anyhow!("no Ollama model"))? } else { model.into() };
+            let m = if model.is_empty() { ollama_probe().1.ok_or_else(|| anyhow!("Ollama has no local model. Pull one (for example `ollama pull llama3.2`) or choose another AI in Settings."))? } else { model.into() };
             let body = serde_json::json!({
                 "model": m, "stream": false, "system": system, "prompt": prompt,
                 "options": {"temperature": 0.2}
@@ -472,10 +489,13 @@ pub fn parse_speaker_map(text: &str) -> BTreeMap<String, String> {
     let start = text.find('{');
     let end = text.rfind('}');
     let (Some(a), Some(b)) = (start, end) else { return BTreeMap::new() };
-    serde_json::from_str::<BTreeMap<String, String>>(&text[a..=b])
+    // Values other than strings (models often answer null for "not sure") are skipped, not
+    // allowed to throw away the whole answer.
+    serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&text[a..=b])
         .unwrap_or_default()
         .into_iter()
-        .filter(|(k, v)| k != "me" && !v.trim().is_empty() && v.len() < 80)
+        .filter_map(|(k, v)| Some((k, v.as_str()?.trim().to_string())))
+        .filter(|(k, v)| k != "me" && !v.is_empty() && v.chars().count() < 80)
         .collect()
 }
 
@@ -492,9 +512,97 @@ mod tests {
     }
 
     #[test]
+    fn ollama_skips_cloud_models() {
+        let tags = serde_json::json!({"models": [
+            {"name": "gpt-oss:120b-cloud", "remote_host": "https://ollama.com:443"},
+            {"name": "kimi:cloud"},
+            {"name": "remote-thing:latest", "remote_host": "https://example.com"},
+            {"name": "llama3.2:3b"},
+        ]});
+        assert_eq!(first_local_model(&tags).as_deref(), Some("llama3.2:3b"));
+        let only_cloud = serde_json::json!({"models": [{"name": "gpt-oss:20b-cloud"}]});
+        assert_eq!(first_local_model(&only_cloud), None);
+    }
+
+    #[test]
     fn parses_speaker_json() {
         let m = parse_speaker_map("Sure: {\"s1\": \"Priya\", \"me\": \"x\", \"s2\": \"\"}");
         assert_eq!(m.len(), 1);
         assert_eq!(m["s1"], "Priya");
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    fn seg(sp: &str, ms: u64, t: &str) -> Segment {
+        Segment { id: 0, start_ms: ms, end_ms: ms + 500, source: AudioSource::System, speaker: sp.into(), text: t.into() }
+    }
+
+    #[test]
+    fn empty_transcript_and_blank_segments() {
+        assert_eq!(transcript_text(&[], &BTreeMap::new(), 1000), "");
+        assert_eq!(transcript_text(&[seg("s1", 0, "   "), seg("s2", 10, "")], &BTreeMap::new(), 1000), "");
+        // A blank line between two lines of the same speaker doesn't split the run.
+        let t = transcript_text(&[seg("s1", 0, "a"), seg("s2", 1, " "), seg("s1", 2, "b")], &BTreeMap::new(), 1000);
+        assert_eq!(t, "[00:00] Speaker 1: a b");
+    }
+
+    #[test]
+    fn long_meeting_timestamps_count_minutes_past_the_hour() {
+        let t = transcript_text(&[seg("me", 3 * 3_600_000 + 61_000, "late")], &BTreeMap::new(), 1000);
+        assert_eq!(t, "[181:01] Me: late");
+    }
+
+    #[test]
+    fn truncation_keeps_head_and_tail_and_respects_utf8() {
+        // ~3 hours of CJK and emoji lines: cutting must never split a character.
+        let segs: Vec<Segment> = (0..4000u64).map(|i| seg(if i % 2 == 0 { "me" } else { "s1" }, i * 2700, &format!("{i}: 予算について話しましょう 🚀"))).collect();
+        let max = 5_000;
+        let t = transcript_text(&segs, &BTreeMap::new(), max);
+        assert!(t.contains("middle of transcript omitted"));
+        assert!(t.starts_with("[00:00] Me: 0:"));
+        assert!(t.ends_with("3999: 予算について話しましょう 🚀"));
+        assert!(t.len() <= max + 64, "{} bytes", t.len());
+        // Budget for many meetings: ask_all splits it and never panics on an empty list.
+        let (_, p) = ask_all_prompt(&[], "anything?");
+        assert!(p.contains("Question: anything?"));
+    }
+
+    #[test]
+    fn speaker_names_use_saved_names_and_fallbacks() {
+        let mut names = BTreeMap::new();
+        names.insert("s2".to_string(), "Zoë Çelik".to_string());
+        names.insert("s3".to_string(), "  ".to_string());
+        assert_eq!(speaker_name("s2", &names), "Zoë Çelik");
+        assert_eq!(speaker_name("s3", &names), "Speaker 3", "blank saved name falls back");
+        assert_eq!(speaker_name("me", &names), "Me");
+        assert_eq!(speaker_name("them", &names), "Them");
+        assert_eq!(speaker_name("guest", &names), "guest");
+    }
+
+    #[test]
+    fn speaker_map_tolerates_nulls_and_non_string_values() {
+        // Models often answer with null for "not sure" instead of leaving the label out.
+        let m = parse_speaker_map("```json\n{\"s1\": \"Priya Shah\", \"s2\": null, \"s3\": 3}\n```");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m["s1"], "Priya Shah");
+        // Names are limited by characters, so non-Latin names aren't dropped for byte length.
+        let long_cjk = "李".repeat(30);
+        let m = parse_speaker_map(&format!("{{\"s1\": \"{long_cjk}\"}}"));
+        assert_eq!(m.get("s1"), Some(&long_cjk));
+        assert!(parse_speaker_map("no json here").is_empty());
+        assert!(parse_speaker_map("{}").is_empty());
+    }
+
+    #[test]
+    fn speaker_prompt_needs_other_side_speech() {
+        let m = Meeting { title: "1:1".into(), created_at: chrono::Utc::now(), ..Default::default() };
+        let mine = Segment { source: AudioSource::Mic, ..seg("me", 0, "just me") };
+        assert!(speaker_names_prompt(&m, &[mine]).is_none());
+        assert!(speaker_names_prompt(&m, &[]).is_none());
+        let (_, p) = speaker_names_prompt(&m, &[seg("s1", 0, "hi"), seg("s2", 1000, "hello")]).unwrap();
+        assert!(p.contains("Labels to identify: s1, s2"));
     }
 }
