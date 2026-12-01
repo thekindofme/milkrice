@@ -41,6 +41,11 @@ name = "desktop"
 path = "tests/desktop.rs"
 required-features = ["desktop"]
 
+[[test]]
+name = "desktop_state"
+path = "tests/desktop_state.rs"
+required-features = ["desktop"]
+
 [dev-dependencies]
 proptest = "1"
 

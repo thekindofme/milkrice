@@ -49,8 +49,17 @@ pub fn sync_dir() -> PathBuf {
     d
 }
 
-fn load<T: for<'a> Deserialize<'a> + Default>(name: &str) -> T {
-    std::fs::read(sync_dir().join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// A missing file is the default. An unreadable one is an error: syncing on from empty state
+/// would stamp every local value as a new edit and overwrite newer edits from other devices.
+fn load<T: for<'a> Deserialize<'a> + Default>(name: &str) -> Result<T> {
+    let p = sync_dir().join(name);
+    let b = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e).with_context(|| format!("couldn't read {}", p.display())),
+    };
+    serde_json::from_slice(&b)
+        .with_context(|| format!("{} is damaged, so sync is paused rather than overwriting edits from other devices", p.display()))
 }
 
 fn save<T: Serialize>(name: &str, v: &T) -> Result<()> {
@@ -335,7 +344,7 @@ pub struct PassReport {
 
 /// One sync pass: export this Mac's meetings, import the other devices'.
 pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassReport> {
-    let mut st: SyncState = load("state.json");
+    let mut st: SyncState = load("state.json")?;
     if st.clock.device.is_empty() {
         st.clock = Clock::new(&cfg.device_id);
     }
@@ -424,7 +433,8 @@ fn merged_view(own: &Record, remotes: &[Record], state: &MeetingState) -> Record
 
 /// Meetings first recorded on an iPhone.
 pub fn iphone_meetings() -> std::collections::BTreeSet<String> {
-    let st: SyncState = load("state.json");
+    // Only labels meetings in the list; a damaged file is reported by the next sync pass.
+    let st: SyncState = load("state.json").unwrap_or_default();
     st.origins
         .iter()
         .filter(|(id, o)| *o == "iphone" || (o.is_empty() && st.modes.get(*id).map(|m| m != "mac").unwrap_or(false)))
