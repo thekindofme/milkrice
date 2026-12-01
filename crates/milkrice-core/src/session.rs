@@ -98,7 +98,7 @@ impl Captures {
         self.mic.is_some() as usize + self.system.is_some() as usize + self.other.len()
     }
     fn take_all(&mut self) -> Vec<CaptureHandle> {
-        let mut v: Vec<CaptureHandle> = self.other.drain(..).collect();
+        let mut v = std::mem::take(&mut self.other);
         v.extend(self.mic.take());
         v.extend(self.system.take());
         v

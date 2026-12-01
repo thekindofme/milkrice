@@ -35,14 +35,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Install ALSA headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - name: Clippy (sync)
-        run: cargo clippy -p milkrice-sync --all-targets --all-features -- -D warnings
+      # dead_code is left to the macOS job: on Linux, code whose only callers are
+      # macOS-only looks unused.
+      - name: Clippy (core, sync)
+        run: cargo clippy -p milkrice-core -p milkrice-sync --all-targets --all-features -- -D warnings -A dead_code
       - name: Test (core, sync)
         run: cargo test -p milkrice-core -p milkrice-sync --all-features
       - name: Test (sync without the desktop feature)
@@ -58,9 +59,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       # `cargo fmt --check` is not run yet: the tree isn't rustfmt-clean, and formatting it
       # now would conflict with every open pull request. Format once they land, then add it.

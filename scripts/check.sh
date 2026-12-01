@@ -28,8 +28,8 @@ if [ "$(uname)" = "Darwin" ]; then
   step "Tests (workspace)"
   cargo test --workspace
 else
-  step "Clippy (sync)"
-  cargo clippy -p milkrice-sync --all-targets --all-features -- -D warnings
+  step "Clippy (core, sync)"
+  cargo clippy -p milkrice-core -p milkrice-sync --all-targets --all-features -- -D warnings -A dead_code
   step "Tests (core, sync)"
   cargo test -p milkrice-core -p milkrice-sync --all-features
   cargo test -p milkrice-sync

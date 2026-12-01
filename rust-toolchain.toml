@@ -1,0 +1,5 @@
+# One Rust version for everyone and for CI, so a new stable release can't turn CI red on
+# an unrelated pull request. Bump it on purpose, in its own pull request.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
