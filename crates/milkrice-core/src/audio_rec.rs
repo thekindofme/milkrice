@@ -330,7 +330,7 @@ fn decode_peaks(path: &Path, split: bool) -> Result<Peaks> {
         let layout = if split { "split".to_string() } else { LAYOUT_MIX.to_string() };
         let mut p = Peaks { step_ms: PEAK_STEP_MS, mic: Vec::new(), call: Vec::new(), layout, sides: split };
         let (mut a, mut b, mut n) = (0f64, 0f64, 0usize);
-        let mut push = |p: &mut Peaks, a: f64, b: f64, n: usize| {
+        let push = |p: &mut Peaks, a: f64, b: f64, n: usize| {
             if split && ch > 1 {
                 p.mic.push(level(a, n));
                 p.call.push(level(b, n));

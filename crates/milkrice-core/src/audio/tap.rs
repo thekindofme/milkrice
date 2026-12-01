@@ -400,11 +400,7 @@ pub fn start(tx: Sender<AudioFrame>, errors: Option<super::CaptureErrors>, hires
             });
             open
         };
-        loop {
-            match stop_rx.recv_timeout(Duration::from_millis(10)) {
-                Err(RecvTimeoutError::Timeout) => {}
-                _ => break,
-            }
+        while let Err(RecvTimeoutError::Timeout) = stop_rx.recv_timeout(Duration::from_millis(10)) {
             buf.clear();
             let lost = run.dropped.swap(0, Ordering::Relaxed) as usize;
             if lost > 0 {

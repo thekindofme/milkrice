@@ -38,6 +38,7 @@ pub fn run() {
         .manage(AppState::new(store))
         .setup(|app| {
             let handle = app.handle().clone();
+            log::info!("{}", commands::build_summary(&handle.config().identifier));
             tray::init(&handle)?;
             migrate_login_item(&handle);
             if let Ok(dir) = std::env::var("MILKRICE_SELFTEST") {
@@ -131,6 +132,7 @@ pub fn run() {
             commands::delete_meeting,
             commands::meeting_audio,
             commands::meeting_audio_peaks,
+            commands::get_build_info,
             commands::delete_meeting_audio,
             commands::audio_storage,
             commands::rename_speaker,

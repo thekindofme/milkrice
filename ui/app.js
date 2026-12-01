@@ -897,6 +897,16 @@ function audioBarHtml(d) {
       <span style="flex:1"></span><button class="link" id="audioDelete">Delete recording</button></div></div>`;
 }
 
+// ------------------------------------------------------------------ build info
+// Which code is running: a dev build looks the same as a release otherwise, and an old one
+// quietly lacks recent fixes.
+function buildInfoHtml() {
+  const b = S.build;
+  if (!b) return "";
+  const date = b.built ? new Date(b.built.replace("Z", ":00Z")).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }) : "";
+  return `Milkrice ${esc(b.version)} · build <span class="mono">${esc(b.commit)}${b.dirty ? "+" : ""}</span>${b.dev ? ` · <b class="dev-tag">Dev build</b> from <span class="mono">${esc(b.branch)}</span>` : ""}${date ? ` · ${esc(date)}` : ""}`;
+}
+
 // ------------------------------------------------------------------ playback timeline
 // Loudness outlines of the kept recordings, per meeting (fetched once, drawn on every render).
 const peaksCache = { id: null, n: 0, parts: null };
@@ -940,8 +950,16 @@ function timelineLegendHtml(d) {
   return keys.map((k) => `<span class="tl-key"><i style="background:${speakerColor(k)}"></i>${esc(speakerName(k, d.meeting))}</span>`).join("");
 }
 
-// CSS colour (incl. var(--x)) -> canvas colour.
+// CSS colour (incl. var(--x)) -> canvas colour, cached until the theme changes.
+const colorCache = new Map();
+window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => { colorCache.clear(); drawTimeline(); });
 function resolveColor(c) {
+  if (colorCache.has(c)) return colorCache.get(c);
+  const v = resolveColorNow(c);
+  colorCache.set(c, v);
+  return v;
+}
+function resolveColorNow(c) {
   const el = document.createElement("i");
   el.style.color = c;
   el.style.display = "none";
@@ -963,8 +981,7 @@ function drawTimeline() {
   g.clearRect(0, 0, w, h);
   const total = timelineMs(d);
   const parts = (peaksCache.id === S.meetingId && peaksCache.parts) || [];
-  const colors = {};
-  const color = (k) => (colors[k] ??= resolveColor(k === null ? "var(--ink-3)" : speakerColor(k)));
+  const color = (k) => resolveColor(k === null ? "var(--ink-3)" : speakerColor(k));
   const laneH = 4, waveH = h - laneH - 3, mid = waveH / 2;
   const head = player.meeting === S.meetingId ? playerMs() : -1;
   const BAR = 3, GAP = 1;
@@ -977,6 +994,13 @@ function drawTimeline() {
   }
   // Loudness bars, coloured by the speaker at that moment (or by side when the transcript has
   // nothing there), dimmed ahead of the playhead.
+  // Segments are sorted by time: walk them alongside the bars instead of searching each time.
+  const segs = d.segments || [];
+  let si = 0;
+  const whoAt = (ms) => {
+    while (si < segs.length && segs[si].end_ms <= ms) si++;
+    return si < segs.length && segs[si].start_ms <= ms ? segs[si].speaker : null;
+  };
   for (let x = 0; x < w; x += BAR + GAP) {
     const t0 = (x / w) * total, t1 = ((x + BAR) / w) * total;
     let mic = 0, call = 0;
@@ -988,7 +1012,8 @@ function drawTimeline() {
     }
     const lvl = Math.max(mic, call) / 255;
     if (lvl <= 0.02) continue;
-    const who = speakerAt(d, (t0 + t1) / 2) ?? (mic > call ? "me" : null);
+    const sides = parts.every((p) => p.sides !== false);
+    const who = whoAt((t0 + t1) / 2) ?? (sides && mic > call ? "me" : null);
     const bh = Math.max(2, lvl * lvl * waveH);
     g.globalAlpha = head >= 0 && t0 <= head ? 1 : 0.42;
     g.fillStyle = color(who);
@@ -1082,6 +1107,7 @@ function stopPlayer() {
 function playAt(ms, { autoplay = true, lead = 500 } = {}) {
   const parts = S.detail?.audio || [];
   if (!parts.length) return;
+  if (autoplay && S.rec.recording) { toast("Playback is off while recording, so it doesn't end up in the transcript"); autoplay = false; }
   let part = parts[0];
   for (const p of parts) if (p.offset_ms <= ms) part = p;
   const a = player.el;
@@ -1110,7 +1136,7 @@ function bindAudio() {
   if (player.meeting && player.meeting !== S.meetingId) stopPlayer();
   tg.onclick = () => {
     if (player.meeting !== S.meetingId || !player.el.dataset.src) playAt(S.detail.segments[0]?.start_ms || 0);
-    else if (player.el.paused) { player.token++; playQuietly(); }
+    else if (player.el.paused) { if (S.rec.recording) return playAt(playerMs(), { lead: 0 }); player.token++; playQuietly(); }
     else { player.token++; player.el.pause(); }
   };
   document.querySelectorAll("[data-play]").forEach((b) => (b.onclick = () => playAt(Number(b.dataset.play))));
@@ -1621,6 +1647,7 @@ function renderSettings(v) {
   <div class="row"><div class="rl"><b>Keep recordings</b><span>Off by default. When on, each meeting's audio is saved on this Mac (about 60 MB an hour) so you can replay any moment from the transcript.</span></div>${sw("keep_audio", s.keep_audio)}</div>
   ${s.keep_audio ? `<div class="row"><div class="rl"><b>Delete recordings after</b><span id="audioUsage">Transcripts and notes are always kept.</span></div>${seg("audio_retention_days", String(s.audio_retention_days), [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["0", "Never"]])}</div>` : ""}
   <div class="row"><div class="rl"><b>Your name</b><span>Used for your lines in transcripts.</span></div><input class="field" id="userName" value="${esc(s.user_name)}" placeholder="Me" /></div>
+  <p class="hint build-info" id="buildInfo">${buildInfoHtml()}</p>
   </div>`;
   v.innerHTML = h;
   bindSettings(v);
@@ -2119,6 +2146,9 @@ function wireEvents() {
     const changed = r.recording !== S.rec.recording || r.paused !== S.rec.paused || r.meeting_id !== S.rec.meeting_id || r.system_audio !== S.rec.system_audio || !!r.auto !== !!S.rec.auto;
     if (!r.recording) S.autoTitle = null;
     const finishing = r.finishing;
+    // The call-audio capture hears everything this Mac plays, so replaying a recording while
+    // recording would put it in the transcript as "the others".
+    if (r.recording && !S.rec.recording && player.meeting) stopPlayer();
     S.rec = r;
     if (finishing) toast("Recording stopped");
     if (changed) { render(true); renderSidebar(); renderSysWarn(); if (!r.recording) { S.sysWarn = false; loadMeetings(); } }
@@ -2164,6 +2194,7 @@ function wireEvents() {
   try {
     wireEvents();
     [S.settings, S.perms, S.prompt] = await Promise.all([invoke("get_settings"), invoke("permissions"), invoke("current_prompt")]);
+    S.build = await invoke("get_build_info").catch(() => null);
     await Promise.all([loadMeetings(), loadModels(), loadEvents(), loadFolders()]);
     if (!S.settings.onboarded) { S.view = "onboarding"; S.vaults = await invoke("obsidian_vaults").catch(() => []); }
     render();

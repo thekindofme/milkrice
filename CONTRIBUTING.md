@@ -16,6 +16,8 @@ scripts/build-local.sh
 open target/release/bundle/macos/Milkrice.app
 ```
 
+To try a build day to day, install it instead: `scripts/install-dev.sh` builds this checkout as **Milkrice Dev** in `~/Applications`, separate from the released Milkrice in `/Applications`, so you always know which one you opened (Settings shows "Dev build" and the commit, and `milkrice.log` records the build at every launch). Both use the same data folder, so run one at a time. Fixes only reach the released app once they're merged and released.
+
 The script runs `cargo tauri build --bundles app`. macOS ties privacy grants (microphone, calendars, screen and system audio) to the app's code signature, so an ad-hoc build asks again after every rebuild. To avoid that, create a self-signed code-signing certificate in Keychain Access and put its name in `src-tauri/tauri.local.conf.json` (git-ignored):
 
 ```json
