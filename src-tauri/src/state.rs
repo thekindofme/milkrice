@@ -60,6 +60,34 @@ pub struct HiddenEvent {
 }
 
 impl Settings {
+    /// Settings as saved by this or another version. A field this version can't read falls back
+    /// to its default on its own, so one bad value doesn't reset everything else (which the
+    /// next save would then make permanent).
+    pub fn from_stored(raw: &str) -> Self {
+        if let Ok(s) = serde_json::from_str(raw) {
+            return s;
+        }
+        let Ok(serde_json::Value::Object(stored)) = serde_json::from_str(raw) else {
+            log::error!("stored settings aren't a JSON object; using defaults");
+            return Self::default();
+        };
+        let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(Self::default()) else {
+            return Self::default();
+        };
+        for (key, value) in stored {
+            let previous = merged.insert(key.clone(), value);
+            if serde_json::from_value::<Self>(serde_json::Value::Object(merged.clone())).is_err() {
+                log::warn!("ignoring stored setting `{key}`: this version can't read its value");
+                match previous {
+                    Some(p) => merged.insert(key, p),
+                    None => merged.remove(&key),
+                };
+            }
+        }
+        // Every key left in `merged` was just checked to deserialize.
+        serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default()
+    }
+
     pub fn is_hidden(&self, ev: &CalEvent) -> bool {
         self.hidden_events.iter().any(|h| if h.series { h.key == ev.series_id() } else { h.key == ev.id })
     }
@@ -134,10 +162,14 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(store: Arc<Store>) -> Self {
-        let settings = store
-            .get_setting("settings")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let settings = match store.get_setting("settings") {
+            Ok(Some(raw)) => Settings::from_stored(&raw),
+            Ok(None) => Settings::default(),
+            Err(e) => {
+                log::error!("couldn't read settings, using defaults for this run: {e:#}");
+                Settings::default()
+            }
+        };
         Self {
             store,
             settings: Mutex::new(settings),
@@ -170,6 +202,24 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_unreadable_setting_does_not_reset_the_rest() {
+        let raw = r#"{"language":"de","provider":"a provider from the future","onboarded":true,
+            "audio_retention_days":"soon","hidden_events":[{"key":"k","title":"Yoga","series":true,"start":null}]}"#;
+        let s = Settings::from_stored(raw);
+        assert_eq!(s.language, "de");
+        assert!(s.onboarded);
+        assert_eq!(s.hidden_events.len(), 1);
+        assert!(s.provider.is_none());
+        assert_eq!(s.audio_retention_days, Settings::default().audio_retention_days);
+    }
+
+    #[test]
+    fn settings_that_are_not_an_object_become_defaults() {
+        assert_eq!(Settings::from_stored("[1,2]").language, Settings::default().language);
+        assert_eq!(Settings::from_stored("not json").calendar_mode, Settings::default().calendar_mode);
+    }
 
     fn ev(id: &str) -> CalEvent {
         CalEvent {
