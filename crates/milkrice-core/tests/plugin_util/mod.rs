@@ -244,14 +244,14 @@ impl Baseline {
 /// A live process, not counting a zombie that someone else's init has yet to reap.
 pub fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks for existence.
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        return false;
-    }
+    let exists = unsafe { libc::kill(pid, 0) } == 0;
     #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        return !stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
+    if exists {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return !stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
+        }
     }
-    true
+    exists
 }
 
 /// Live processes still in the group.
