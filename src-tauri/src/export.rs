@@ -58,8 +58,8 @@ pub fn export_now(app: &AppHandle, id: &str) -> anyhow::Result<Option<std::path:
         return Ok(None);
     }
     let segs = state.store.segments(id)?;
-    if segs.is_empty() && m.notes.trim().is_empty() && m.enhanced.trim().is_empty() {
-        return Ok(None); // nothing worth a note yet
+    if !milkrice_core::obsidian::worth_a_note(&m, &segs) {
+        return Ok(None);
     }
     let prev = (!m.export_path.is_empty()).then(|| std::path::PathBuf::from(&m.export_path));
     let path = milkrice_core::obsidian::export(&m, &segs, &opts, prev.as_deref())?;

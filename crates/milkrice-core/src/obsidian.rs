@@ -205,6 +205,11 @@ fn after_front_matter(note: &str) -> Option<&str> {
     })
 }
 
+/// Whether a meeting has anything to put in a note yet. A note is never written without it.
+pub fn worth_a_note(m: &Meeting, segs: &[Segment]) -> bool {
+    !segs.is_empty() || !m.notes.trim().is_empty() || !m.enhanced.trim().is_empty()
+}
+
 /// Write (or update) a meeting's note. `previous` is the path written last time, so a renamed
 /// meeting moves its file instead of leaving a duplicate. Returns the path written.
 pub fn export(m: &Meeting, segs: &[Segment], opts: &ExportOptions, previous: Option<&Path>) -> Result<PathBuf> {
