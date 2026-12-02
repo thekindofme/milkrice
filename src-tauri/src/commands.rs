@@ -535,12 +535,11 @@ pub fn list_folders(state: State<AppState>) -> R<Vec<Folder>> {
 
 /// Create a folder (or reuse one with the same name); optionally put a note in it.
 #[tauri::command]
-pub fn create_folder(app: AppHandle, state: State<AppState>, name: String, meeting_id: Option<String>) -> R<Folder> {
+pub fn create_folder(state: State<AppState>, name: String, meeting_id: Option<String>) -> R<Folder> {
     let f = state.store.create_folder(&name).map_err(e)?;
     recorder::folders_changed();
     if let Some(id) = meeting_id {
         state.store.set_meeting_folder(&id, &f.id, true).map_err(e)?;
-        crate::export::schedule(&app, &id);
     }
     Ok(f)
 }
@@ -565,7 +564,7 @@ pub fn delete_folder(state: State<AppState>, id: String) -> R<()> {
 }
 
 #[tauri::command]
-pub fn set_meeting_folder(app: AppHandle, state: State<AppState>, meeting_id: String, folder_id: String, on: bool) -> R<()> {
+pub fn set_meeting_folder(state: State<AppState>, meeting_id: String, folder_id: String, on: bool) -> R<()> {
     state.store.set_meeting_folder(&meeting_id, &folder_id, on).map_err(e)?;
     recorder::folders_changed();
     if !on {
@@ -577,7 +576,6 @@ pub fn set_meeting_folder(app: AppHandle, state: State<AppState>, meeting_id: St
             }
         }
     }
-    crate::export::schedule(&app, &meeting_id);
     Ok(())
 }
 
@@ -600,21 +598,18 @@ pub fn create_meeting(state: State<AppState>, title: Option<String>) -> R<Meetin
 }
 
 #[tauri::command]
-pub fn update_meeting(app: AppHandle, state: State<AppState>, id: String, field: String, value: String) -> R<()> {
+pub fn update_meeting(state: State<AppState>, id: String, field: String, value: String) -> R<()> {
     state.store.set_field(&id, &field, &value).map_err(e)?;
     if field == "enhanced" {
         // Mark the AI notes as edited by the user (export/agents label them; Regenerate asks first).
         state.store.set_field(&id, "enhanced_edited", "1").map_err(e)?;
     }
-    crate::export::schedule(&app, &id);
     Ok(())
 }
 
 #[tauri::command]
-pub fn update_segment(app: AppHandle, state: State<AppState>, id: i64, text: String) -> R<()> {
-    let meeting_id = state.store.update_segment_text(id, &text).map_err(e)?;
-    crate::export::schedule(&app, &meeting_id);
-    Ok(())
+pub fn update_segment(state: State<AppState>, id: i64, text: String) -> R<()> {
+    state.store.update_segment_text(id, &text).map(drop).map_err(e)
 }
 
 #[tauri::command]
@@ -705,8 +700,7 @@ pub fn audio_storage() -> Value {
 
 /// Rename a speaker; naming two speakers the same merges them.
 #[tauri::command]
-pub fn rename_speaker(app: AppHandle, state: State<AppState>, id: String, key: String, name: String) -> R<()> {
-    crate::export::schedule(&app, &id);
+pub fn rename_speaker(state: State<AppState>, id: String, key: String, name: String) -> R<()> {
     let mut m = state.store.get_meeting(&id).map_err(e)?.ok_or("not found")?;
     let name = name.trim().to_string();
     // Naming (or confirming) a speaker by hand clears the AI's guess.
@@ -807,7 +801,6 @@ pub async fn identify_speakers(app: AppHandle, id: String) -> R<()> {
             let unnamed = segs.iter().any(|s| s.source == milkrice_core::AudioSource::System && !m.speakers.contains_key(&s.speaker));
             if !unnamed {
                 let _ = app.emit("meeting-updated", json!({"id": id}));
-                crate::export::schedule(&app, &id);
                 return Ok(());
             }
         }
@@ -831,7 +824,6 @@ pub async fn identify_speakers(app: AppHandle, id: String) -> R<()> {
         state.store.set_field(&id, "speakers", &serde_json::to_string(&m.speakers)?)?;
         state.store.set_field(&id, "speakers_guessed", &serde_json::to_string(&m.speakers_guessed)?)?;
         let _ = app.emit("meeting-updated", json!({"id": id}));
-        crate::export::schedule(&app, &id);
         Ok(())
     })
     .await

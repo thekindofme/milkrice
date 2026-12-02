@@ -8,6 +8,7 @@ mod sync;
 mod tray;
 mod updater;
 
+use milkrice_core::store::Change;
 use state::AppState;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -38,6 +39,12 @@ pub fn run() {
         .manage(AppState::new(store))
         .setup(|app| {
             let handle = app.handle().clone();
+            let h = handle.clone();
+            handle.state::<AppState>().store.set_change_hook(move |c| match c {
+                Change::Content(id) | Change::Stopped(id) => export::schedule(&h, &id),
+                // A recording in progress isn't exported; its Stopped will be.
+                Change::Started(_) => {}
+            })?;
             log::info!("{}", commands::build_summary(&handle.config().identifier));
             tray::init(&handle)?;
             migrate_login_item(&handle);

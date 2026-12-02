@@ -343,7 +343,6 @@ pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
         state.voiceprints.lock().insert(id.clone(), result.clusterer);
         let _ = app2.emit("meeting-updated", json!({"id": id}));
         emit_rec_state(&app2);
-        crate::export::schedule(&app2, &id);
         // No AI provider chosen yet: never pick one implicitly. The note asks the user instead.
         if run_ai && state.settings().auto_enhance && state.settings().provider.is_some() {
             if let Err(e) = after_meeting(&app2, &id) {
@@ -549,7 +548,6 @@ pub fn enhance(app: &AppHandle, m: &Meeting, segments: &[Segment], p: llm::Provi
     };
     state.store.set_field(&m.id, "enhanced_by", &by)?;
     state.store.set_field(&m.id, "enhanced_edited", "0")?;
-    crate::export::schedule(app, &m.id);
     let _ = app.emit("meeting-updated", json!({"id": m.id}));
     Ok(out)
 }
