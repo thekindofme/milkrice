@@ -14,7 +14,10 @@ pub(crate) fn killpg(pgid: i32, sig: libc::c_int) -> io::Result<()> {
     // SAFETY: plain syscall with integer arguments.
     if unsafe { libc::killpg(pgid, sig) } < 0 {
         let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ESRCH) {
+        // Darwin answers EPERM, not ESRCH, when every member left is a zombie. The pgid is one
+        // our unreaped child leads, so it can't belong to anyone else.
+        let gone = e.raw_os_error() == Some(libc::ESRCH) || (cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EPERM));
+        if !gone {
             return Err(e);
         }
     }
