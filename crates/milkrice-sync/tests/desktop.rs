@@ -138,6 +138,22 @@ fn mac_and_simulated_iphone() {
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0].text, "Let's ship v2.");
 
+    // 7b'. A transcript-only or a length-only edit is written outside `Store`, so no store
+    // write raises a change: the app exports it only because it is in `imported`.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    store.set_change_hook(move |c| sink.lock().unwrap().push(c)).unwrap();
+    for (k, v) in [("transcript", json!([[0, 1500, "Speaker", "Let's ship v2 on Monday."]])), ("duration_ms", json!(1800))] {
+        mfields.insert(k.into(), v);
+        let out = merge::merge("mac-1", &mfields, &mut mstate, &recs2["mac-1"], &mut clock, wall());
+        phone_vault.write_record(&out.record).unwrap();
+        let r = desktop::sync_pass(&cfg, &mac_vault, &store).unwrap();
+        assert_eq!(r.imported, vec!["mac-1".to_string()], "{k}");
+        assert!(seen.lock().unwrap().is_empty(), "{k}: sync wrote through the store, so the explicit publish is redundant");
+    }
+    assert_eq!(store.segments("mac-1").unwrap()[0].text, "Let's ship v2 on Monday.");
+    assert_eq!(store.get_meeting("mac-1").unwrap().unwrap().duration_ms, 1800);
+
     // 7c. A meeting deleted on the Mac reaches the phone as a tombstone.
     store
         .create_meeting(&Meeting { id: "mac-2".into(), title: "Scratch".into(), created_at: now, status: "done".into(), ..Default::default() })
