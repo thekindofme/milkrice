@@ -67,8 +67,8 @@ pub enum Request {
 /// (on the database's busy timeout, say) without holding up anything else.
 pub type Serve = dyn Fn(&PluginId, Request) -> Result<Value> + Send + Sync;
 
-/// Told whenever a plugin's status changes, which includes each report on its work. It runs on the host's
-/// supervisor thread, so it must return at once: post a message, never wait.
+/// Told whenever a plugin's status changes, which includes each report on its work. It runs on
+/// the host's supervisor thread, so it must return at once: post a message, never wait.
 pub type Nudge = dyn Fn(&PluginId, &Status) + Send + Sync;
 
 /// Every limit the host enforces. The app uses [`Limits::DEFAULT`]; tests shrink copies.
