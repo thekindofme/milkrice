@@ -187,3 +187,30 @@ fn a_meeting_that_never_finishes_is_answered_failed_and_shutdown_closes_the_rest
     drop(rig);
     base.settled();
 }
+
+#[test]
+fn settings_changed_just_before_a_meeting_reach_the_plugin_first() {
+    let _turn = serial();
+    let base = Baseline::take();
+    let rig = Rig::new(fast());
+    let id = rig.enable("record-stdin", true);
+    for n in 0..10 {
+        rig.host.set_settings(&id, serde_json::json!({ "n": n })).unwrap();
+        let rx = rig.host.run_now(&id, &[format!("m-{n}")]).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Long enough for the writer to be waiting for its next line when the settings change.
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut n = None;
+    for m in stdin_lines(&rig, &id) {
+        match m["type"].as_str().unwrap() {
+            "hello" | "settings" => n = m["settings"]["n"].as_i64(),
+            "meeting.changed" => assert_eq!(Some(format!("m-{}", n.unwrap_or(-1))).as_deref(), m["meeting_id"].as_str(), "settings arrived after the meeting"),
+            _ => {}
+        }
+    }
+    rig.shutdown();
+    nothing_left(&rig.pids(&id));
+    drop(rig);
+    base.settled();
+}

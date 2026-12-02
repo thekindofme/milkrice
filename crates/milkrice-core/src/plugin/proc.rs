@@ -178,6 +178,7 @@ fn writer(mut stdin: std::process::ChildStdin, hello: Vec<u8>, rx: Receiver<Out>
     let fd = stdin.as_raw_fd();
     let (mut pending, mut off, mut end) = (hello, 0, false);
     let mut blocked_since: Option<Instant> = None;
+    let mut held: Option<Out> = None;
     while !ctx.exit.load(Ordering::Relaxed) {
         if off == pending.len() {
             if end {
@@ -189,7 +190,13 @@ fn writer(mut stdin: std::process::ChildStdin, hello: Vec<u8>, rx: Receiver<Out>
             let newest = settings.lock().take();
             pending = match newest {
                 Some(s) => ToPlugin::Settings { settings: (*s).clone() }.line(),
-                None => match rx.recv_timeout(ctx.tick) {
+                None => match held.take().map_or_else(|| rx.recv_timeout(ctx.tick), Ok) {
+                    // Settings that changed while this line was queued go first: the app set
+                    // them before whatever the line is about.
+                    Ok(o) if settings.lock().is_some() => {
+                        held = Some(o);
+                        Vec::new()
+                    }
                     Ok(Out::Line(l)) => l,
                     Ok(Out::End) => {
                         end = true;
