@@ -143,9 +143,13 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub settings: Mutex<Settings>,
     pub engine: Mutex<Option<Arc<Mutex<Transcriber>>>>,
-    pub engine_loading: AtomicBool,
+    /// Held while the speech model loads, so two callers don't each load a copy.
+    pub engine_load: Mutex<()>,
     pub embedder: Mutex<Option<Arc<Mutex<SpeakerEmbedder>>>>,
     pub recording: Mutex<Option<ActiveRecording>>,
+    /// Held from the check for an active recording until the new one is stored, so two starts
+    /// (scheduler, tray, UI) can't both begin and leave one session running with no owner.
+    pub starting: Mutex<()>,
     pub downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub providers: Mutex<Option<Vec<ProviderInfo>>>,
     pub events: Mutex<Vec<CalEvent>>,
@@ -174,9 +178,10 @@ impl AppState {
             store,
             settings: Mutex::new(settings),
             engine: Mutex::new(None),
-            engine_loading: AtomicBool::new(false),
+            engine_load: Mutex::new(()),
             embedder: Mutex::new(None),
             recording: Mutex::new(None),
+            starting: Mutex::new(()),
             downloads: Mutex::new(HashMap::new()),
             providers: Mutex::new(None),
             events: Mutex::new(Vec::new()),
