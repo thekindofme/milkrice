@@ -70,12 +70,12 @@ fn write_notes(store: &Store, id: &str) -> Result<String> {
     let segs: Vec<Segment> = store.segments(id)?;
     if m.title.trim().is_empty() {
         let (sys, prompt) = llm::title_prompt(&m, &segs);
-        if let Ok(t) = llm::complete(p, &model, &sys, &prompt) {
+        if let Ok(t) = llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT) {
             store.set_field(id, "title", t.trim().trim_matches('"'))?;
         }
     }
     let (sys, prompt) = llm::enhance_prompt(&m, &segs);
-    let out = llm::complete(p, &model, &sys, &prompt)?;
+    let out = llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT)?;
     let by = llm::provenance(p, &model);
     store.set_field(id, "enhanced", &out)?;
     store.set_field(id, "enhanced_by", &by)?;

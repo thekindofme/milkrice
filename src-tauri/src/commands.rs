@@ -807,7 +807,7 @@ pub async fn identify_speakers(app: AppHandle, id: String) -> R<()> {
         let (p, model) = recorder::provider(&state)?;
         let (sys, prompt) = llm::speaker_names_prompt(&recorder::with_user_name(&state, m.clone()), &segs)
             .ok_or_else(|| anyhow::anyhow!("No other speakers in this meeting."))?;
-        let map = llm::parse_speaker_map(&llm::complete(p, &model, &sys, &prompt)?);
+        let map = llm::parse_speaker_map(&llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT)?);
         // Only fill in names the user hasn't set: a confirmed name always wins.
         let mut added = 0;
         for (k, v) in map {
@@ -848,7 +848,7 @@ pub async fn ask(app: AppHandle, id: String, question: String) -> R<String> {
         let (p, model) = recorder::provider(&state)?;
         let (sys, prompt) = llm::ask_prompt(&m, &segs, &history, &question);
         state.store.add_chat(&id, "user", &question)?;
-        let answer = llm::complete(p, &model, &sys, &prompt)?;
+        let answer = llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT)?;
         state.store.add_chat(&id, "assistant", &answer)?;
         Ok(answer)
     })
@@ -885,7 +885,7 @@ pub async fn ask_all(app: AppHandle, question: String) -> R<String> {
         anyhow::ensure!(!data.is_empty(), "No meetings yet.");
         let (p, model) = recorder::provider(&state)?;
         let (sys, prompt) = llm::ask_all_prompt(&data, &question);
-        llm::complete(p, &model, &sys, &prompt)
+        llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT)
     })
     .await
 }

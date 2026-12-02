@@ -1,14 +1,16 @@
 //! AI notes through whatever the user already has: the Claude Code CLI (Haiku), the Codex CLI
 //! (Luna) using their existing subscriptions, or a local Ollama server. No API keys, no accounts.
+use crate::pgroup;
 use crate::store::Meeting;
 use crate::types::{AudioSource, Segment};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,19 +31,80 @@ pub struct ProviderInfo {
     pub detail: String,
 }
 
-/// Wait for a child to exit; once `timeout` has passed, kill and reap it and return None.
-fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
-    let start = Instant::now();
-    loop {
-        if let Some(st) = child.try_wait()? {
-            return Ok(Some(st));
+/// How long an AI request may take, from start to the last byte of its answer.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// How long a SIGKILLed leader gets to be reaped.
+const REAP: Duration = Duration::from_secs(1);
+
+/// How long the pipes may stay open once the group is dead. Only a process that left the group
+/// (`setsid`) can hold them past the kill.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// A command running in its own process group. Dropping it kills the whole group, so no exit
+/// path leaves a child or grandchild running.
+struct Group {
+    child: Child,
+    reaped: bool,
+}
+
+impl Group {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        Ok(Self { child: cmd.process_group(0).spawn()?, reaped: false })
+    }
+
+    /// Whether the leader exited within `timeout`. It is not reaped, so the group can't be
+    /// replaced by an unrelated one before `finish` kills it.
+    fn wait(&self, timeout: Duration) -> std::io::Result<bool> {
+        let pid = pgroup::pgid(&self.child)?;
+        let until = Instant::now() + timeout;
+        loop {
+            if pgroup::exited(pid)? {
+                return Ok(true);
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Ok(false);
+            }
+            std::thread::sleep((until - now).min(Duration::from_millis(50)));
         }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
+    }
+
+    /// Kill what the command left running and reap it.
+    fn finish(mut self) -> std::io::Result<ExitStatus> {
+        self.reaped = true;
+        pgroup::kill(&mut self.child, REAP)
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if let Err(e) = pgroup::kill(&mut self.child, REAP) {
+            log::warn!("stopping process group {}: {e}", self.child.id());
+        }
+    }
+}
+
+/// Reads `r` to its end on a thread of its own; the answer arrives on the returned channel.
+fn read_all(mut r: impl Read + Send + 'static) -> std::io::Result<mpsc::Receiver<std::io::Result<String>>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("ai cli pipe".into()).spawn(move || {
+        let mut buf = Vec::new();
+        let res = r.read_to_end(&mut buf).map(|_| String::from_utf8_lossy(&buf).into_owned());
+        // The receiver has given up after its deadline; nobody is left to tell.
+        let _ = tx.send(res);
+    })?;
+    Ok(rx)
+}
+
+/// The pipe's text, waiting no later than `until`.
+fn collect(rx: &mpsc::Receiver<std::io::Result<String>>, until: Instant) -> Result<String> {
+    match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(r) => r.context("reading the AI CLI's output"),
+        Err(_) => bail!("the AI CLI left a process holding its output open"),
     }
 }
 
@@ -50,24 +113,15 @@ const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run `shell -ilc script` and return its stdout, or None if it fails or outlives `timeout`.
 fn login_shell_output(shell: &str, script: &str, timeout: Duration) -> Option<String> {
-    let mut child = Command::new(shell)
-        .args(["-ilc", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut so = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = so.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    wait_or_kill(&mut child, timeout).ok()??;
-    // Something an rc file left running can keep the pipe open after the shell is gone.
-    let out = rx.recv_timeout(Duration::from_secs(2)).ok()?;
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let mut cmd = Command::new(shell);
+    cmd.args(["-ilc", script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut g = Group::spawn(&mut cmd).ok()?;
+    let out = read_all(g.child.stdout.take()?).ok()?;
+    if !g.wait(timeout).ok()? {
+        return None;
+    }
+    g.finish().ok()?;
+    collect(&out, Instant::now() + PIPE_GRACE).ok()
 }
 
 /// The PATH a new terminal would have, exactly as the user's login shell reports it (no extras
@@ -132,31 +186,24 @@ fn run(mut cmd: Command, stdin: &str, timeout: Duration) -> Result<String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("starting AI CLI")?;
+    let mut g = Group::spawn(&mut cmd).context("starting AI CLI")?;
     {
-        let mut si = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
+        let mut si = g.child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let input = stdin.to_string();
         std::thread::spawn(move || {
+            // A CLI that stops reading its input early says what went wrong through its exit
+            // status and stderr.
             let _ = si.write_all(input.as_bytes());
         });
     }
-    let mut so = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    let mut se = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = so.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = se.read_to_string(&mut s);
-        s
-    });
-    let Some(status) = wait_or_kill(&mut child, timeout)? else {
+    let out = read_all(g.child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?)?;
+    let err = read_all(g.child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?)?;
+    if !g.wait(timeout)? {
         bail!("AI request timed out after {}s", timeout.as_secs());
-    };
-    let out = out_t.join().unwrap_or_default();
-    let err = err_t.join().unwrap_or_default();
+    }
+    let status = g.finish()?;
+    let until = Instant::now() + PIPE_GRACE;
+    let (out, err) = (collect(&out, until)?, collect(&err, until)?);
     if !status.success() {
         let msg = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
         bail!("AI CLI failed ({status}): {}", if msg.is_empty() { out.trim().to_string() } else { msg });
@@ -303,8 +350,7 @@ fn first_local_model(tags: &serde_json::Value) -> Option<String> {
 }
 
 /// One-shot completion. `model` empty = provider default.
-pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str) -> Result<String> {
-    let timeout = Duration::from_secs(240);
+pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str, timeout: Duration) -> Result<String> {
     let out = match provider {
         Provider::Claude => {
             let bin = find_bin("claude").ok_or_else(|| anyhow!("Claude Code CLI not found"))?;
@@ -613,6 +659,64 @@ mod tests {
         let e = run(c, "", Duration::from_millis(300)).unwrap_err();
         assert!(e.to_string().contains("timed out"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Runs `script` as a CLI that records its own pid, then that of each child it starts with
+    /// `spawn`. A run that outlives 10 s fails the test.
+    fn group_cli(script: &str, timeout: Duration) -> (Result<String>, Duration, Vec<i32>) {
+        let pids = std::env::temp_dir().join(format!("milkrice-llm-{}", uuid::Uuid::new_v4()));
+        let mut c = Command::new("/bin/sh");
+        let pre = format!("p='{}'; echo $$ > \"$p\"; spawn() {{ \"$@\" & echo $! >> \"$p\"; }}", pids.display());
+        c.args(["-c", &format!("{pre}; {script}")]);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let r = run(c, "", timeout);
+            let _ = tx.send((r, start.elapsed()));
+        });
+        let (r, took) = rx.recv_timeout(Duration::from_secs(10)).expect("the CLI's run did not return");
+        let recorded = std::fs::read_to_string(&pids).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+        let _ = std::fs::remove_file(pids); // best effort: a temp file
+        (r, took, recorded)
+    }
+
+    /// The CLI's group is empty and every child it recorded is gone.
+    fn assert_all_gone(pids: &[i32]) {
+        crate::pgroup::tests::assert_group_gone(pids[0]);
+        let until = Instant::now() + Duration::from_secs(5);
+        for &pid in pids {
+            // SAFETY: signal 0 only checks for existence.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(Instant::now() < until, "process {pid} is still running");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cli_that_leaves_a_child_holding_stdout_returns_at_its_exit() {
+        let (r, took, pids) = group_cli("echo notes; spawn sleep 600; exit 0", Duration::from_secs(8));
+        assert_eq!(r.unwrap().trim(), "notes");
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        assert_eq!(pids.len(), 2);
+        assert_all_gone(&pids);
+    }
+
+    #[test]
+    fn a_hanging_cli_is_killed_with_its_children_at_the_timeout() {
+        let (r, took, pids) = group_cli("spawn sleep 600; sleep 600", Duration::from_millis(300));
+        assert!(r.unwrap_err().to_string().contains("timed out"));
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+        assert_eq!(pids.len(), 2);
+        assert_all_gone(&pids);
+    }
+
+    #[test]
+    fn a_failing_cli_reports_its_last_error_line() {
+        let (r, _, pids) = group_cli("echo partial; echo 'bad flag' >&2; exit 2", Duration::from_secs(8));
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("bad flag") && e.contains('2'), "{e}");
+        assert_all_gone(&pids);
     }
 
     #[test]
