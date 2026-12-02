@@ -30,6 +30,8 @@ const READ_CHUNK: usize = 64 * 1024;
 pub(crate) enum Note {
     Spawned(io::Result<Running>),
     Msg(FromPlugin),
+    /// The plugin wrote this file, and the app has been told.
+    Written { meeting_id: String, path: PathBuf },
     /// Already logged by the reader.
     Bad,
     StdoutClosed,
@@ -156,7 +158,7 @@ fn wire(job: &Job, run: &mut Running, out_rx: Receiver<Out>) -> io::Result<()> {
     lower_priority(run.pgid);
     let ctx = job.ctx.clone();
     let id = job.spec.id.as_str();
-    let hello = ToPlugin::Hello { protocol: PROTOCOL, milkrice: env!("CARGO_PKG_VERSION"), settings: (*job.settings).clone() }.line();
+    let hello = ToPlugin::Hello { protocol: PROTOCOL, milkrice: env!("CARGO_PKG_VERSION").into(), settings: (*job.settings).clone() }.line();
     let (settings, stuck) = (job.unsent.clone(), job.limits.stuck);
     let wctx = ctx.clone();
     run.threads.push(thread(id, "in", move || writer(stdin, hello, out_rx, settings, stuck, &wctx))?);
@@ -283,10 +285,12 @@ fn handle(m: Result<FromPlugin, Bad>, ready: &mut bool, spec: &PluginSpec, serve
             send_out(out, Out::Line(reply.line()), ctx)
         }
         Ok(FromPlugin::FileWritten { meeting_id, path }) => {
-            if let Err(e) = serve(&spec.id, Request::FileWritten { meeting_id, path }) {
+            let req = Request::FileWritten { meeting_id: meeting_id.clone(), path: path.clone() };
+            // The file is written whether or not the app could note where.
+            if let Err(e) = serve(&spec.id, req) {
                 log.lock().note(&format!("could not record the written file: {e:#}"));
             }
-            true
+            ctx.tell(Note::Written { meeting_id, path })
         }
         Ok(FromPlugin::Log { level, msg }) => {
             log.lock().write(format!("{level:?}: {msg}\n").as_bytes());

@@ -27,7 +27,7 @@ fn fault(fixture: &str, builtin: bool, limits: Limits, f: impl FnOnce(&Rig, &Plu
 }
 
 fn wrote(meeting: &str) -> impl Fn(&Status) -> bool + '_ {
-    move |s| s.last == Some(Report::Plugin { kind: StatusKind::Wrote, meeting_id: Some(meeting.into()) })
+    move |s| s.last == Some(Report::Plugin { kind: StatusKind::Wrote, meeting_id: Some(meeting.into()), error: None })
 }
 
 fn event_failed(meeting: &str) -> impl Fn(&Status) -> bool + '_ {
@@ -268,7 +268,7 @@ fn a_crashed_host_s_plugins_are_swept_at_the_next_start() {
     assert!(alive(pids[0]), "the plugin outlived its host");
     assert!(data.join("run.pid").exists());
     let serve = Box::new(|_: &PluginId, _| Ok(serde_json::Value::Null));
-    let next = milkrice_core::plugin::Host::new(HostConfig { root: root.clone(), limits: fast(), serve });
+    let next = milkrice_core::plugin::Host::new(HostConfig { root: root.clone(), limits: fast(), serve, nudge: Box::new(|_, _| {}) });
     nothing_left(&pids);
     assert!(!data.join("run.pid").exists());
     drop(next);

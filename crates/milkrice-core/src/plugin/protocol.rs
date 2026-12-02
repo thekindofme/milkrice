@@ -7,20 +7,15 @@ use std::path::PathBuf;
 /// The protocol version in `hello`. There is no compatibility promise until there is a second.
 pub const PROTOCOL: u32 = 1;
 
-/// Host to plugin.
-#[derive(Debug, Clone, Serialize)]
+/// Host to plugin. Plugins written in Rust parse it with the same type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ToPlugin {
     #[serde(rename = "hello")]
-    Hello { protocol: u32, milkrice: &'static str, settings: Value },
+    Hello { protocol: u32, milkrice: String, settings: Value },
     /// A meeting changed; the plugin answers with `done` carrying the same `id`.
     #[serde(rename = "meeting.changed")]
-    MeetingChanged {
-        id: u64,
-        meeting_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        previous_path: Option<String>,
-    },
+    MeetingChanged { id: u64, meeting_id: String },
     #[serde(rename = "settings")]
     Settings { settings: Value },
     #[serde(rename = "action")]
@@ -45,16 +40,27 @@ pub enum ToPlugin {
 
 impl ToPlugin {
     /// The message as one line, newline included.
-    pub(crate) fn line(&self) -> Vec<u8> {
-        // Serializing these types can't fail: every map key is a string and no impl errors.
-        let mut v = serde_json::to_vec(self).unwrap_or_default();
-        v.push(b'\n');
-        v
+    pub fn line(&self) -> Vec<u8> {
+        line(self)
     }
 }
 
+impl FromPlugin {
+    /// The message as one line, newline included.
+    pub fn line(&self) -> Vec<u8> {
+        line(self)
+    }
+}
+
+fn line(m: &impl Serialize) -> Vec<u8> {
+    // Serializing these types can't fail: every map key is a string and no impl errors.
+    let mut v = serde_json::to_vec(m).unwrap_or_default();
+    v.push(b'\n');
+    v
+}
+
 /// Plugin to host. Unknown fields are ignored; an unknown `type` is a bad message.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum FromPlugin {
     #[serde(rename = "ready")]
@@ -70,8 +76,14 @@ pub enum FromPlugin {
     },
     #[serde(rename = "file.written")]
     FileWritten { meeting_id: String, path: PathBuf },
+    /// `error` says what went wrong, for `failed`.
     #[serde(rename = "status")]
-    Status { kind: StatusKind, meeting_id: Option<String> },
+    Status {
+        kind: StatusKind,
+        meeting_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     #[serde(rename = "log")]
     Log { level: Level, msg: String },
 }
@@ -262,7 +274,7 @@ mod tests {
         assert_eq!(parse(b"{\"type\":\"done\",\"id\":3,\"extra\":true}"), Ok(FromPlugin::Done { id: 3 }));
         assert_eq!(
             parse(br#"{"type":"status","kind":"nothing_to_write","meeting_id":"m-1"}"#),
-            Ok(FromPlugin::Status { kind: StatusKind::NothingToWrite, meeting_id: Some("m-1".into()) })
+            Ok(FromPlugin::Status { kind: StatusKind::NothingToWrite, meeting_id: Some("m-1".into()), error: None })
         );
         assert_eq!(
             parse(br#"{"type":"meeting.get","id":4,"meeting_id":"m-1","with":["transcript","notes"]}"#),
@@ -275,7 +287,7 @@ mod tests {
         let s = |m: ToPlugin| String::from_utf8(m.line()).unwrap();
         assert_eq!(s(ToPlugin::Shutdown), "{\"type\":\"shutdown\"}\n");
         assert_eq!(
-            s(ToPlugin::MeetingChanged { id: 7, meeting_id: "m-1".into(), previous_path: None }),
+            s(ToPlugin::MeetingChanged { id: 7, meeting_id: "m-1".into() }),
             "{\"type\":\"meeting.changed\",\"id\":7,\"meeting_id\":\"m-1\"}\n"
         );
         assert_eq!(
@@ -283,8 +295,33 @@ mod tests {
             "{\"type\":\"reply\",\"to\":4,\"ok\":false,\"error\":\"no such meeting\"}\n"
         );
         assert_eq!(
-            s(ToPlugin::Hello { protocol: PROTOCOL, milkrice: "0.1.0", settings: serde_json::json!({"vault": "/v"}) }),
+            s(ToPlugin::Hello { protocol: PROTOCOL, milkrice: "0.1.0".into(), settings: serde_json::json!({"vault": "/v"}) }),
             "{\"type\":\"hello\",\"protocol\":1,\"milkrice\":\"0.1.0\",\"settings\":{\"vault\":\"/v\"}}\n"
         );
+    }
+
+    #[test]
+    fn every_message_reads_back_as_itself() {
+        let to = [
+            ToPlugin::Hello { protocol: PROTOCOL, milkrice: "0.1.0".into(), settings: serde_json::json!(null) },
+            ToPlugin::MeetingChanged { id: 1, meeting_id: "m-1".into() },
+            ToPlugin::Settings { settings: serde_json::json!({"root": "/v"}) },
+            ToPlugin::Reply { to: 2, ok: true, data: Some(serde_json::json!({"meeting": null})), error: None },
+            ToPlugin::Shutdown,
+        ];
+        for m in to {
+            assert_eq!(serde_json::from_slice::<ToPlugin>(&m.line()).unwrap(), m);
+        }
+        let from = [
+            FromPlugin::Ready,
+            FromPlugin::Done { id: 3 },
+            FromPlugin::MeetingGet { id: 4, meeting_id: "m-1".into(), with: vec![With::Transcript] },
+            FromPlugin::FileWritten { meeting_id: "m-1".into(), path: "/v/m.md".into() },
+            FromPlugin::Status { kind: StatusKind::Failed, meeting_id: Some("m-1".into()), error: Some("disk full".into()) },
+            FromPlugin::Log { level: Level::Warn, msg: "slow".into() },
+        ];
+        for m in from {
+            assert_eq!(parse(m.line().trim_ascii_end()), Ok(m));
+        }
     }
 }

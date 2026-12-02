@@ -43,6 +43,14 @@ pub(crate) enum Act {
     Forget,
 }
 
+/// How an event ended, for whoever asked for the meeting with `Host::run_now`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Done(String),
+    /// Every attempt was cut short.
+    Failed(String),
+}
+
 struct Event {
     seq: u64,
     meeting_id: String,
@@ -64,6 +72,8 @@ pub(crate) struct Machine {
     seq: u64,
     idle_since: Instant,
     last: Option<Report>,
+    reports: u64,
+    ended: Option<Ended>,
 }
 
 impl Machine {
@@ -81,6 +91,8 @@ impl Machine {
             seq: 0,
             idle_since: now,
             last: None,
+            reports: 0,
+            ended: None,
         }
     }
 
@@ -98,7 +110,7 @@ impl Machine {
             Phase::Failed { reason, .. } => State::Failed { reason },
             Phase::Off { reason } => State::Off { reason },
         };
-        Status { state, last: self.last.clone(), bad_messages: self.bad.len() }
+        Status { state, last: self.last.clone(), reports: self.reports, bad_messages: self.bad.len() }
     }
 
     pub(crate) fn has_retry(&self) -> bool {
@@ -157,7 +169,7 @@ impl Machine {
     pub(crate) fn done(&mut self, seq: u64, now: Instant) -> Result<(), Bad> {
         match &self.event {
             Some(e) if e.seq == seq => {
-                self.event = None;
+                self.ended = self.event.take().map(|e| Ended::Done(e.meeting_id));
                 self.backoff = 0;
                 self.idle_since = now;
                 Ok(())
@@ -166,8 +178,14 @@ impl Machine {
         }
     }
 
-    pub(crate) fn report(&mut self, kind: StatusKind, meeting_id: Option<String>) {
-        self.last = Some(Report::Plugin { kind, meeting_id });
+    pub(crate) fn report(&mut self, kind: StatusKind, meeting_id: Option<String>, error: Option<String>) {
+        self.last = Some(Report::Plugin { kind, meeting_id, error });
+        self.reports += 1;
+    }
+
+    /// The event that ended since the last call, if any.
+    pub(crate) fn take_ended(&mut self) -> Option<Ended> {
+        self.ended.take()
     }
 
     pub(crate) fn bad(&mut self, now: Instant) -> Option<Act> {
@@ -289,7 +307,9 @@ impl Machine {
         let Some(e) = self.event.take() else { return };
         let tries = e.tries + 1;
         if tries >= self.limits.event_tries {
-            self.last = Some(Report::EventFailed { meeting_id: e.meeting_id });
+            self.last = Some(Report::EventFailed { meeting_id: e.meeting_id.clone() });
+            self.reports += 1;
+            self.ended = Some(Ended::Failed(e.meeting_id));
         } else {
             self.retry = Some((e.meeting_id, tries));
         }
@@ -462,6 +482,8 @@ mod tests {
             started(&mut m, now);
             let (seq, _) = m.next_event(now, || Some("m-1".into())).unwrap();
             m.done(seq, now).unwrap();
+            assert_eq!(m.take_ended(), Some(Ended::Done("m-1".into())));
+            assert_eq!(m.take_ended(), None);
             m.shutdown(now);
             m.exited(now);
         }
@@ -484,8 +506,12 @@ mod tests {
                 assert_eq!(m.tick(now, true), Some(Act::Kill));
                 m.exited(now);
                 assert_eq!(m.phase(), Phase::Idle, "not counted as a crash");
+                if attempt < 2 {
+                    assert_eq!(m.take_ended(), None, "retried, not ended");
+                }
             }
-            assert_eq!(m.status().last, Some(Report::EventFailed { meeting_id: id }));
+            assert_eq!(m.status().last, Some(Report::EventFailed { meeting_id: id.clone() }));
+            assert_eq!(m.take_ended(), Some(Ended::Failed(id)));
             assert!(!m.has_retry());
         }
     }
@@ -560,5 +586,14 @@ mod tests {
         assert_eq!(m.next_event(t0, || Some("m-2".into())), None, "one event at a time");
         assert_eq!(m.done(seq + 1, t0), Err(Bad::Unexpected));
         assert_eq!(m.done(seq, t0), Ok(()));
+    }
+
+    #[test]
+    fn a_repeated_report_still_changes_the_status() {
+        let mut m = Machine::new(Limits::DEFAULT, true, Instant::now());
+        m.report(StatusKind::Failed, Some("m-1".into()), Some("disk full".into()));
+        let first = m.status();
+        m.report(StatusKind::Failed, Some("m-1".into()), Some("disk full".into()));
+        assert_ne!(m.status(), first, "the app hears of every failure");
     }
 }

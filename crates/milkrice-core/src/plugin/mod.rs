@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use proc::{Ctx, Job, Note, Out, Running, Tagged};
 use protocol::{StatusKind, ToPlugin, With};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +65,10 @@ pub enum Request {
 /// Answers plugin requests. It runs on the asking plugin's own reader thread, so it may block
 /// (on the database's busy timeout, say) without holding up anything else.
 pub type Serve = dyn Fn(&PluginId, Request) -> Result<Value> + Send + Sync;
+
+/// Told whenever a plugin's status changes, which includes each report on its work. It runs on the host's
+/// supervisor thread, so it must return at once: post a message, never wait.
+pub type Nudge = dyn Fn(&PluginId, &Status) + Send + Sync;
 
 /// Every limit the host enforces. The app uses [`Limits::DEFAULT`]; tests shrink copies.
 #[derive(Debug, Clone, Copy)]
@@ -118,6 +123,12 @@ impl Limits {
         log_max: 1024 * 1024,
         tick: Duration::from_millis(250),
     };
+
+    /// The longest one meeting can take, retries and a restart included, before the host says
+    /// how it ended.
+    pub fn longest_event(&self) -> Duration {
+        (self.event + self.handshake + self.backoff[self.backoff.len() - 1]) * self.event_tries
+    }
 }
 
 /// Why a plugin stopped working.
@@ -145,15 +156,26 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
     /// The plugin's own `status` message.
-    Plugin { kind: StatusKind, meeting_id: Option<String> },
+    Plugin { kind: StatusKind, meeting_id: Option<String>, error: Option<String> },
     /// The plugin never finished this meeting, after every attempt.
     EventFailed { meeting_id: String },
+}
+
+/// How a meeting asked for with [`Host::run_now`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Written(PathBuf),
+    NotWritten,
+    /// The plugin's error, or why the host gave up on the meeting.
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
     pub last: Option<Report>,
+    /// How many reports there have been, so a repeat of the same report is still news.
+    pub reports: u64,
     /// Bad messages in the current window.
     pub bad_messages: usize,
 }
@@ -163,6 +185,7 @@ pub struct HostConfig {
     pub root: PathBuf,
     pub limits: Limits,
     pub serve: Box<Serve>,
+    pub nudge: Box<Nudge>,
 }
 
 /// What the app and the supervisor share. Every lock here is held only to read or update
@@ -171,6 +194,9 @@ struct Shared {
     limits: Limits,
     root: PathBuf,
     serve: Arc<Serve>,
+    nudge: Box<Nudge>,
+    /// Lock order: boards, then waiters.
+    waiters: Mutex<Vec<Waiter>>,
     active: AtomicBool,
     boards: Mutex<Vec<Board>>,
     wake: (Sender<()>, Receiver<()>),
@@ -187,6 +213,16 @@ struct Board {
     status: Status,
     id: PluginId,
     new_change: bool,
+}
+
+/// Someone waiting for meetings asked for with [`Host::run_now`].
+struct Waiter {
+    slot: usize,
+    /// Only an event that started at or after this answers: one already under way may have
+    /// read the meeting before the change the caller is waiting for.
+    since: Instant,
+    meetings: HashSet<String>,
+    tx: Sender<(String, Outcome)>,
 }
 
 enum Cmd {
@@ -213,6 +249,8 @@ impl Host {
             limits: cfg.limits,
             root: cfg.root,
             serve: Arc::from(cfg.serve),
+            nudge: cfg.nudge,
+            waiters: Mutex::new(Vec::new()),
             active: AtomicBool::new(false),
             boards: Mutex::new(Vec::new()),
             wake: crossbeam_channel::bounded(1),
@@ -240,7 +278,7 @@ impl Host {
         if boards.iter().any(|b| b.id == spec.id) {
             bail!("plugin {} is already enabled", spec.id.as_str());
         }
-        let status = Status { state: State::Idle, last: None, bad_messages: 0 };
+        let status = Status { state: State::Idle, last: None, reports: 0, bad_messages: 0 };
         let id = spec.id.clone();
         boards.push(Board { map: Default::default(), settings: Arc::new(settings), unsent: Default::default(), status, id, new_change: false });
         // Sent under the boards lock, so the supervisor's slots stay in the boards' order.
@@ -263,6 +301,36 @@ impl Host {
         }
         // Full means a wake-up is already pending.
         let _ = self.shared.wake.0.try_send(());
+    }
+
+    /// Deliver these meetings to the plugin now, with no debounce, one at a time as usual. Each
+    /// one's outcome arrives on the returned channel; a meeting being recorded is answered
+    /// `NotWritten` at once. The channel closes if the host shuts down first.
+    pub fn run_now(&self, id: &PluginId, meetings: &[String]) -> Result<Receiver<(String, Outcome)>> {
+        if !self.shared.active.load(Ordering::Acquire) {
+            bail!("the plugin host has shut down");
+        }
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let now = Instant::now();
+        let mut boards = self.shared.boards.lock();
+        let Some(slot) = boards.iter().position(|b| &b.id == id) else { bail!("plugin {} is not enabled", id.as_str()) };
+        let b = &mut boards[slot];
+        let mut wanted = HashSet::new();
+        for m in meetings {
+            if b.map.push_now(m, now) {
+                wanted.insert(m.clone());
+            } else if tx.send((m.clone(), Outcome::NotWritten)).is_err() {
+                log::warn!("run_now: receiver gone");
+            }
+        }
+        b.new_change = true;
+        if !wanted.is_empty() {
+            self.shared.waiters.lock().push(Waiter { slot, since: now, meetings: wanted, tx });
+        }
+        drop(boards);
+        // Full means a wake-up is already pending.
+        let _ = self.shared.wake.0.try_send(());
+        Ok(rx)
     }
 
     /// Newest wins: a burst of changes reaches the plugin as its last value, without a restart.
@@ -330,6 +398,14 @@ struct Slot {
     run: Option<Running>,
     spawning: bool,
     gen: u64,
+    flight: Option<Flight>,
+}
+
+/// The event in flight and what the plugin has said about it so far.
+struct Flight {
+    meeting_id: String,
+    started: Instant,
+    outcome: Outcome,
 }
 
 struct Supervisor<'a> {
@@ -368,12 +444,14 @@ fn supervise(shared: &Shared) {
         }
     }
     s.abandon();
+    // Closes every waiter's channel, so nobody waits for meetings that will never run.
+    shared.waiters.lock().clear();
 }
 
 impl Supervisor<'_> {
     fn enable(&mut self, spec: Arc<PluginSpec>) {
         let machine = Machine::new(self.shared.limits, spec.builtin, Instant::now());
-        self.slots.push(Slot { spec, machine, run: None, spawning: false, gen: 0 });
+        self.slots.push(Slot { spec, machine, run: None, spawning: false, gen: 0, flight: None });
     }
 
     fn shutdown(&mut self, deadline: Instant) {
@@ -469,11 +547,45 @@ impl Supervisor<'_> {
         if let Some(hello) = hello {
             self.spawn(i, hello, unsent, now);
         }
-        if let Some((id, meeting_id)) = event {
-            self.send(i, &ToPlugin::MeetingChanged { id, meeting_id, previous_path: None }, now);
+        // Before the next event replaces the flight the ended one is answered from.
+        if let Some(ended) = self.slots[i].machine.take_ended() {
+            self.answer(i, ended);
         }
-        let status = self.slots[i].machine.status();
-        self.shared.boards.lock()[i].status = status;
+        if let Some((id, meeting_id)) = event {
+            let flight = Flight { meeting_id: meeting_id.clone(), started: now, outcome: Outcome::NotWritten };
+            self.slots[i].flight = Some(flight);
+            self.send(i, &ToPlugin::MeetingChanged { id, meeting_id }, now);
+        }
+        let p = &self.slots[i];
+        let status = p.machine.status();
+        let changed = {
+            let mut boards = self.shared.boards.lock();
+            let b = &mut boards[i];
+            let changed = b.status != status;
+            if changed {
+                b.status = status.clone();
+            }
+            changed
+        };
+        if changed {
+            (self.shared.nudge)(&p.spec.id, &status);
+        }
+    }
+
+    /// Tell whoever asked for the meeting how its event ended.
+    fn answer(&mut self, i: usize, ended: supervise::Ended) {
+        let (meeting_id, failed) = match ended {
+            supervise::Ended::Done(m) => (m, None),
+            supervise::Ended::Failed(m) => (m, Some("it didn't finish in time".to_string())),
+        };
+        let Some(flight) = self.slots[i].flight.take().filter(|f| f.meeting_id == meeting_id) else { return };
+        let outcome = failed.map_or(flight.outcome, Outcome::Failed);
+        self.shared.waiters.lock().retain_mut(|w| {
+            let mine = w.slot == i && w.since <= flight.started && w.meetings.remove(&meeting_id);
+            // A closed channel means nobody is waiting any more.
+            let open = !mine || w.tx.send((meeting_id.clone(), outcome.clone())).is_ok();
+            open && !w.meetings.is_empty()
+        });
     }
 
     fn spawn(&mut self, i: usize, settings: Arc<Value>, unsent: proc::Unsent, now: Instant) {
@@ -592,8 +704,15 @@ impl Supervisor<'_> {
                 let r = match m {
                     protocol::FromPlugin::Ready => p.machine.ready(now),
                     protocol::FromPlugin::Done { id } => p.machine.done(id, now),
-                    protocol::FromPlugin::Status { kind, meeting_id } => {
-                        p.machine.report(kind, meeting_id);
+                    protocol::FromPlugin::Status { kind, meeting_id, error } => {
+                        if let Some(f) = p.flight.as_mut().filter(|f| meeting_id.as_ref() == Some(&f.meeting_id)) {
+                            match kind {
+                                StatusKind::Failed => f.outcome = Outcome::Failed(error.clone().unwrap_or_else(|| "the plugin failed".into())),
+                                StatusKind::NothingToWrite => f.outcome = Outcome::NotWritten,
+                                StatusKind::Ok | StatusKind::Wrote => {}
+                            }
+                        }
+                        p.machine.report(kind, meeting_id, error);
                         Ok(())
                     }
                     // Requests and logs are handled on the reader thread.
@@ -608,6 +727,12 @@ impl Supervisor<'_> {
                         p.machine.bad(now)
                     }
                 }
+            }
+            Note::Written { meeting_id, path } => {
+                if let Some(f) = p.flight.as_mut().filter(|f| f.meeting_id == meeting_id) {
+                    f.outcome = Outcome::Written(path);
+                }
+                None
             }
             Note::Bad => p.machine.bad(now),
             // A process that is exiting closes stdout first; `drive` tells the two apart.

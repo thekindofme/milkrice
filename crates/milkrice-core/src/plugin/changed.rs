@@ -37,6 +37,16 @@ impl ChangedMap {
         }
     }
 
+    /// Due at once, for a meeting the user asked for. False for one being recorded, which is
+    /// not queued: its note waits for the recording to stop.
+    pub(crate) fn push_now(&mut self, id: &str, now: Instant) -> bool {
+        if self.recording.contains(id) {
+            return false;
+        }
+        self.set_due(id, now);
+        true
+    }
+
     /// The meeting waiting longest that is due and not recording.
     pub(crate) fn pop_due(&mut self, now: Instant) -> Option<String> {
         let id = self.ready().filter(|(_, &at)| at <= now).min_by_key(|(_, &at)| at).map(|(id, _)| id.clone())?;
@@ -134,5 +144,17 @@ mod tests {
         let later = t0 + D * 2;
         assert_eq!(m.pop_due(later).as_deref(), Some("m-a"));
         assert_eq!(m.pop_due(later).as_deref(), Some("m-b"));
+    }
+
+    #[test]
+    fn an_asked_for_meeting_is_due_at_once_unless_it_is_recording() {
+        let t0 = Instant::now();
+        let mut m = ChangedMap::default();
+        m.push(&content("m-edit"), t0, D);
+        assert!(m.push_now("m-edit", t0));
+        m.push(&Change::Started("m-live".into()), t0, D);
+        assert!(!m.push_now("m-live", t0));
+        assert_eq!(m.pop_due(t0).as_deref(), Some("m-edit"), "no debounce");
+        assert_eq!(m.pop_due(t0 + D * 10), None);
     }
 }

@@ -3,13 +3,13 @@
 mod plugin_util;
 
 use milkrice_core::plugin::protocol::{StatusKind, With};
-use milkrice_core::plugin::{Limits, PluginId, PluginSpec, Report, Request, State};
+use milkrice_core::plugin::{Limits, Outcome, PluginId, PluginSpec, Report, Request, State};
 use milkrice_core::store::Change;
 use plugin_util::*;
 use std::time::{Duration, Instant};
 
 fn finished(meeting: &str) -> impl Fn(&milkrice_core::plugin::Status) -> bool + '_ {
-    move |s| s.last == Some(Report::Plugin { kind: StatusKind::Wrote, meeting_id: Some(meeting.into()) })
+    move |s| s.last == Some(Report::Plugin { kind: StatusKind::Wrote, meeting_id: Some(meeting.into()), error: None })
 }
 
 fn stdin_lines(rig: &Rig, id: &PluginId) -> Vec<serde_json::Value> {
@@ -130,4 +130,60 @@ fn a_plugin_can_be_enabled_once_and_not_after_shutdown() {
     rig.shutdown();
     assert!(rig.host.enable(spec("no-done"), serde_json::json!({})).is_err());
     rig.edit("m-after");
+}
+
+fn outcomes(rx: &crossbeam_channel::Receiver<(String, Outcome)>, n: usize, timeout: Duration) -> Vec<(String, Outcome)> {
+    let mut got: Vec<_> = (0..n).map(|i| rx.recv_timeout(timeout).unwrap_or_else(|e| panic!("outcome {i}: {e}"))).collect();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    got
+}
+
+#[test]
+fn meetings_asked_for_now_skip_the_debounce_and_each_reports_how_it_ended() {
+    let _turn = serial();
+    let base = Baseline::take();
+    let rig = Rig::new(Limits { debounce: Duration::from_secs(60), ..fast() });
+    let id = rig.enable("record-stdin", true);
+    rig.publish(Change::Started("m-live".into()));
+    let names = ["m-a", "m-b", "m-live"].map(String::from);
+    let rx = rig.host.run_now(&id, &names).unwrap();
+    let got = outcomes(&rx, 3, Duration::from_secs(5));
+    assert_eq!(
+        got,
+        [
+            ("m-a".into(), Outcome::Written("/vault/m-a.md".into())),
+            ("m-b".into(), Outcome::Written("/vault/m-b.md".into())),
+            ("m-live".into(), Outcome::NotWritten),
+        ]
+    );
+    assert!(!rig.read(&id, "stdin").contains("m-live"), "a meeting being recorded is not run");
+    let nudges = rig.nudges.lock().clone();
+    assert!(nudges.iter().all(|(n, _)| n == &id));
+    for m in ["m-a", "m-b"] {
+        assert!(nudges.iter().any(|(_, s)| finished(m)(s)), "a report for {m} was passed on: {nudges:?}");
+    }
+    assert!(nudges.iter().any(|(_, s)| s.state == State::Ready), "state changes are passed on");
+    rig.shutdown();
+    nothing_left(&rig.pids(&id));
+    drop(rig);
+    base.settled();
+}
+
+#[test]
+fn a_meeting_that_never_finishes_is_answered_failed_and_shutdown_closes_the_rest() {
+    let _turn = serial();
+    let base = Baseline::take();
+    let rig = Rig::new(fast());
+    let id = rig.enable("no-done", true);
+    let rx = rig.host.run_now(&id, &["m-stuck".to_string()]).unwrap();
+    let (m, outcome) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(m, "m-stuck");
+    assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+    let pending = rig.host.run_now(&id, &["m-next".to_string()]).unwrap();
+    rig.shutdown();
+    assert_eq!(pending.recv_timeout(Duration::from_secs(1)), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
+    assert!(rig.host.run_now(&id, &["m-late".to_string()]).is_err());
+    nothing_left(&rig.pids(&id));
+    drop(rig);
+    base.settled();
 }

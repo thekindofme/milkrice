@@ -77,6 +77,8 @@ pub struct Rig {
     pub limits: Limits,
     /// What the fake app was asked, in order.
     pub requests: Arc<Mutex<Vec<Request>>>,
+    /// Every status the host passed on, in order.
+    pub nudges: Arc<Mutex<Vec<(PluginId, Status)>>>,
 }
 
 impl Rig {
@@ -97,8 +99,11 @@ impl Rig {
             seen.lock().push(r);
             Ok(answer)
         });
-        let host = Host::new(HostConfig { root: root.clone(), limits, serve });
-        Self { host, root, limits, requests }
+        let nudges = Arc::new(Mutex::new(Vec::new()));
+        let told = nudges.clone();
+        let nudge = Box::new(move |id: &PluginId, s: &Status| told.lock().push((id.clone(), s.clone())));
+        let host = Host::new(HostConfig { root: root.clone(), limits, serve, nudge });
+        Self { host, root, limits, requests, nudges }
     }
 
     pub fn enable(&self, fixture: &str, builtin: bool) -> PluginId {
