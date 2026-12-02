@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -199,10 +199,46 @@ struct Shared {
     /// Lock order: boards, then waiters.
     waiters: Mutex<Vec<Waiter>>,
     active: AtomicBool,
+    /// Take it with [`Shared::boards`], which first applies queued changes.
     boards: Mutex<Vec<Board>>,
+    /// Changes not yet applied to the boards. A publish only queues here, so it doesn't wait
+    /// for a supervisor that was preempted while holding the boards lock.
+    changes: (Sender<Queued>, Receiver<Queued>),
     wake: (Sender<()>, Receiver<()>),
+    /// When the sleeping supervisor will wake anyway, in nanoseconds after `epoch`; `AWAKE`
+    /// while it runs. A change due later needs no wake-up: waking a thread on every keystroke
+    /// lets it preempt the thread that published.
+    asleep_until: AtomicU64,
+    epoch: Instant,
     cmds: (Sender<Cmd>, Receiver<Cmd>),
     notes: (Sender<Tagged>, Receiver<Tagged>),
+}
+
+const AWAKE: u64 = u64::MAX;
+const CHANGE_QUEUE: usize = 4096;
+
+/// A published change and when it was published.
+type Queued = (Change, Instant);
+
+impl Shared {
+    fn boards(&self) -> parking_lot::MutexGuard<'_, Vec<Board>> {
+        let mut boards = self.boards.lock();
+        for (c, at) in self.changes.1.try_iter() {
+            push_all(&mut boards, &c, at, self.limits.debounce);
+        }
+        boards
+    }
+
+    fn nanos(&self, t: Instant) -> u64 {
+        u64::try_from(t.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(AWAKE - 1)
+    }
+}
+
+fn push_all(boards: &mut [Board], c: &Change, at: Instant, debounce: Duration) {
+    for b in boards {
+        b.map.push(c, at, debounce);
+        b.new_change = true;
+    }
 }
 
 struct Board {
@@ -254,7 +290,10 @@ impl Host {
             waiters: Mutex::new(Vec::new()),
             active: AtomicBool::new(false),
             boards: Mutex::new(Vec::new()),
+            changes: crossbeam_channel::bounded(CHANGE_QUEUE),
             wake: crossbeam_channel::bounded(1),
+            asleep_until: AtomicU64::new(AWAKE),
+            epoch: Instant::now(),
             cmds: crossbeam_channel::unbounded(),
             // Bounded, so a chatty plugin's reader blocks (and the plugin with it) instead of
             // growing the host's memory.
@@ -275,7 +314,7 @@ impl Host {
             }
             Sup::Running(_) => {}
         }
-        let mut boards = self.shared.boards.lock();
+        let mut boards = self.shared.boards();
         if boards.iter().any(|b| b.id == spec.id) {
             bail!("plugin {} is already enabled", spec.id.as_str());
         }
@@ -296,12 +335,23 @@ impl Host {
             return;
         }
         let now = Instant::now();
-        for b in self.shared.boards.lock().iter_mut() {
-            b.map.push(c, now, self.shared.limits.debounce);
-            b.new_change = true;
+        let debounce = self.shared.limits.debounce;
+        if let Err(e) = self.shared.changes.0.try_send((c.clone(), now)) {
+            // Full: the supervisor is far behind, so wait for the lock rather than lose this.
+            let (c, at) = e.into_inner();
+            push_all(&mut self.shared.boards(), &c, at, debounce);
         }
-        // Full means a wake-up is already pending.
-        let _ = self.shared.wake.0.try_send(());
+        let due = match c {
+            Change::Content(_) => now + debounce,
+            Change::Stopped(_) => now,
+            // Only holds the meeting back, and the queue is applied before anything due is taken.
+            Change::Started(_) => return,
+        };
+        // After the push, so a supervisor that went to sleep before it is woken.
+        if self.shared.nanos(due) < self.shared.asleep_until.load(Ordering::SeqCst) {
+            // Full means a wake-up is already pending.
+            let _ = self.shared.wake.0.try_send(());
+        }
     }
 
     /// Deliver these meetings to the plugin now, with no debounce, one at a time as usual. Each
@@ -313,7 +363,7 @@ impl Host {
         }
         let (tx, rx) = crossbeam_channel::unbounded();
         let now = Instant::now();
-        let mut boards = self.shared.boards.lock();
+        let mut boards = self.shared.boards();
         let Some(slot) = boards.iter().position(|b| &b.id == id) else { bail!("plugin {} is not enabled", id.as_str()) };
         let b = &mut boards[slot];
         let mut wanted = HashSet::new();
@@ -337,7 +387,7 @@ impl Host {
     /// Newest wins: a burst of changes reaches the plugin as its last value, without a restart.
     pub fn set_settings(&self, id: &PluginId, settings: Value) -> Result<()> {
         let new = Arc::new(settings);
-        let mut boards = self.shared.boards.lock();
+        let mut boards = self.shared.boards();
         let Some(b) = boards.iter_mut().find(|b| &b.id == id) else { bail!("plugin {} is not enabled", id.as_str()) };
         let replaced = (b.unsent.lock().replace(new.clone()), std::mem::replace(&mut b.settings, new));
         drop(boards);
@@ -346,7 +396,7 @@ impl Host {
     }
 
     pub fn status(&self, id: &PluginId) -> Option<Status> {
-        self.shared.boards.lock().iter().find(|b| &b.id == id).map(|b| b.status.clone())
+        self.shared.boards().iter().find(|b| &b.id == id).map(|b| b.status.clone())
     }
 
     /// Ask every plugin to stop, SIGKILL every group at `deadline` or after the grace period,
@@ -431,7 +481,9 @@ fn supervise(shared: &Shared) {
                 break;
             }
         }
-        let wait = s.next_wake(now).saturating_duration_since(now);
+        let next = s.next_wake(now);
+        shared.asleep_until.store(shared.nanos(next), Ordering::SeqCst);
+        let wait = next.saturating_duration_since(now);
         let (notes, cmds, wake) = (&shared.notes.1, &shared.cmds.1, &shared.wake.1);
         select! {
             recv(notes) -> n => if let Ok(n) = n { s.note(n) },
@@ -443,6 +495,7 @@ fn supervise(shared: &Shared) {
             recv(wake) -> _ => {},
             default(wait) => {},
         }
+        shared.asleep_until.store(AWAKE, Ordering::SeqCst);
     }
     s.abandon();
     // Closes every waiter's channel, so nobody waits for meetings that will never run.
@@ -500,7 +553,7 @@ impl Supervisor<'_> {
         }
         // One board per lock, so a publish waits for at most one map's scan.
         for i in 0..self.slots.len() {
-            if let Some(t) = self.shared.boards.lock()[i].map.next_due().filter(|&t| t > now) {
+            if let Some(t) = self.shared.boards()[i].map.next_due().filter(|&t| t > now) {
                 next = next.min(t);
             }
         }
@@ -527,7 +580,7 @@ impl Supervisor<'_> {
         let closing = self.closing.is_some();
         let p = &mut self.slots[i];
         let (act, hello, event, unsent) = {
-            let mut boards = self.shared.boards.lock();
+            let mut boards = self.shared.boards();
             let b = &mut boards[i];
             if std::mem::take(&mut b.new_change) {
                 p.machine.changed(now);
@@ -560,7 +613,7 @@ impl Supervisor<'_> {
         let p = &self.slots[i];
         let status = p.machine.status();
         let changed = {
-            let mut boards = self.shared.boards.lock();
+            let mut boards = self.shared.boards();
             let b = &mut boards[i];
             let changed = b.status != status;
             if changed {

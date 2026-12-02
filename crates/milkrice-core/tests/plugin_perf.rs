@@ -5,6 +5,7 @@
 mod plugin_util;
 
 use milkrice_core::plugin::Limits;
+use milkrice_core::store::Change;
 use plugin_util::*;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -37,26 +38,37 @@ fn with_no_plugin_enabled_the_host_has_no_threads_files_or_allocations() {
 #[ignore = "timing: run in release mode by CI"]
 fn publishing_stays_fast_while_plugins_misbehave() {
     let _turn = serial();
-    let limits = Limits { event: Duration::from_millis(300), stuck: Duration::from_millis(300), debounce: Duration::ZERO, ..Limits::DEFAULT };
+    // The real debounce, with a recording stopping now and then so the supervisor is also woken.
+    let limits = Limits { event: Duration::from_millis(300), stuck: Duration::from_millis(300), ..Limits::DEFAULT };
     let rig = Rig::new(limits);
     let ids: Vec<_> = ["never-reads", "no-done", "slow-done", "hang-handshake", "crash-mid-stream"].iter().map(|f| rig.enable(f, true)).collect();
     let big = serde_json::json!({ "notes": "x".repeat(300 * 1024) });
-    let mut took = Vec::with_capacity(20_000);
+    // The same amount of work with no plugin involved, timed in the same loop: on a busy runner
+    // both are preempted alike, so only time above this floor is the host's.
+    let control = parking_lot::Mutex::new(std::collections::HashMap::<String, Instant>::new());
+    let (mut took, mut floor) = (Vec::with_capacity(20_000), Vec::with_capacity(20_000));
     for n in 0..20_000 {
         if n % 1000 == 0 {
             rig.host.set_settings(&ids[0], big.clone()).unwrap();
         }
-        let c = edit(&format!("m-{}", n % 500));
+        let id = format!("m-{}", n % 500);
+        let c = if n % 100 == 0 { Change::Stopped(id) } else { Change::Content(id) };
         let t = Instant::now();
         rig.host.changed(&c);
         took.push(t.elapsed());
+        let t = Instant::now();
+        control.lock().insert(black_box(format!("m-{}", n % 500)), t);
+        floor.push(t.elapsed());
         std::thread::sleep(Duration::from_micros(200));
     }
-    took.sort();
-    let (p999, max) = (took[took.len() * 999 / 1000], took[took.len() - 1]);
-    println!("publishing with five misbehaving plugins: p99.9 {p999:?}, max {max:?}");
-    // Targets: p99.9 under 200 us, max under 50 ms.
-    assert!(p999 < Duration::from_micros(600), "p99.9 {p999:?}, target 200 us");
-    assert!(max < Duration::from_millis(150), "max {max:?}, target 50 ms");
+    let pct = |v: &mut Vec<Duration>| {
+        v.sort();
+        (v[v.len() * 999 / 1000], v[v.len() - 1])
+    };
+    let ((p999, max), (floor_p999, floor_max)) = (pct(&mut took), pct(&mut floor));
+    println!("publishing with five misbehaving plugins: p99.9 {p999:?}, max {max:?} (no-plugin floor: p99.9 {floor_p999:?}, max {floor_max:?})");
+    // Targets above the floor: p99.9 under 200 us, max under 50 ms.
+    assert!(p999 < floor_p999 + Duration::from_micros(600), "p99.9 {p999:?}, floor {floor_p999:?}, target 200 us above it");
+    assert!(max < floor_max + Duration::from_millis(150), "max {max:?}, floor {floor_max:?}, target 50 ms above it");
     rig.shutdown();
 }
