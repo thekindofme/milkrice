@@ -119,7 +119,7 @@ pub fn suggest(note: &NoteInfo, filed: &[(String, NoteInfo)]) -> Option<(String,
     }
     let mut best: Option<(String, f32)> = None;
     for (fid, mut s) in per {
-        s.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        s.sort_by(|a, b| b.total_cmp(a));
         let score = if s[0] >= 1.0 || s.len() == 1 { s[0] } else { (s[0] + s[1]) / 2.0 };
         if best.as_ref().map(|b| score > b.1 || (score == b.1 && fid < b.0.as_str())).unwrap_or(true) {
             best = Some((fid.to_string(), score));

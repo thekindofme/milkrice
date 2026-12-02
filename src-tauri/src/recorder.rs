@@ -30,6 +30,7 @@ pub fn ensure_engine(state: &AppState) -> Result<Arc<Mutex<Transcriber>>> {
         .clone()
         .or_else(|| catalog::MODELS.iter().find(|m| models::is_downloaded(m)).map(|m| m.id.to_string()))
         .ok_or_else(|| anyhow!("Download a speech model first (Settings → Models)."))?;
+    let _loading = state.engine_load.lock();
     if let Some(e) = state.engine.lock().as_ref() {
         if e.lock().model_id == id {
             e.lock().set_language(Some(s.language.clone()));
@@ -37,10 +38,7 @@ pub fn ensure_engine(state: &AppState) -> Result<Arc<Mutex<Transcriber>>> {
         }
     }
     let spec = catalog::find(&id).ok_or_else(|| anyhow!("unknown model {id}"))?;
-    state.engine_loading.store(true, Ordering::Relaxed);
-    let res = Transcriber::load(spec);
-    state.engine_loading.store(false, Ordering::Relaxed);
-    let mut t = res?;
+    let mut t = Transcriber::load(spec)?;
     t.set_language(Some(s.language));
     let arc = Arc::new(Mutex::new(t));
     *state.engine.lock() = Some(arc.clone());
@@ -259,6 +257,13 @@ pub fn emit_rec_state(app: &AppHandle) {
 }
 
 pub fn start(app: &AppHandle, meeting_id: &str, event_end: Option<DateTime<Utc>>) -> Result<()> {
+    let state = app.state::<AppState>();
+    let _starting = state.starting.lock();
+    start_locked(app, meeting_id, event_end)
+}
+
+/// `start` for a caller that already holds `AppState::starting`.
+fn start_locked(app: &AppHandle, meeting_id: &str, event_end: Option<DateTime<Utc>>) -> Result<()> {
     let state = app.state::<AppState>();
     if let Some(r) = state.recording.lock().as_ref() {
         if r.meeting_id == meeting_id {
@@ -748,10 +753,11 @@ pub fn calendar_selftest(app: AppHandle, secs: i64) {
 /// stop the current session (keeping its transcript and speakers) and resume the same note.
 pub fn swap_input(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
+    let _starting = state.starting.lock();
     let Some(rec) = state.recording.lock().take() else { return Ok(()) };
     let id = rec.meeting_id.clone();
     let res = rec.session.stop();
     state.store.mark_stopped(&id, rec.offset_ms + res.duration_ms)?;
     state.voiceprints.lock().insert(id.clone(), res.clusterer);
-    start(app, &id, rec.event_end)
+    start_locked(app, &id, rec.event_end)
 }

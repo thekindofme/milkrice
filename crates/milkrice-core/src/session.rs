@@ -467,13 +467,13 @@ impl Session {
         for c in handles {
             c.stop();
         }
-        if let Some(h) = self.segmenter.take() {
-            let _ = h.join();
+        if self.segmenter.take().is_some_and(|h| h.join().is_err()) {
+            log::error!("the audio segmenter thread panicked; the end of this recording may be missing");
         }
         let (clusterer, relabel) = self
             .worker
             .take()
-            .and_then(|h| h.join().ok())
+            .and_then(|h| h.join().inspect_err(|_| log::error!("the transcription thread panicked; speaker voice prints for this recording are lost")).ok())
             .unwrap_or_else(|| (SpeakerClusterer::new(crate::diarize::DEFAULT_THRESHOLD), vec![]));
         SessionResult { duration_ms, clusterer, relabel }
     }
@@ -601,7 +601,7 @@ fn pause_points(samples: &[f32]) -> Vec<usize> {
         return vec![];
     }
     let mut sorted = rms.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(f32::total_cmp);
     let loud = sorted[sorted.len() * 9 / 10];
     let quiet = (loud * 0.1).max(1e-4);
     let mut out = Vec::new();
@@ -810,6 +810,13 @@ mod tests {
         let at = p[0] as f32 / SAMPLE_RATE as f32;
         assert!((2.0..2.3).contains(&at), "cut at {at}s");
         assert!(pause_points(&tone(5.0)).is_empty());
+    }
+
+    #[test]
+    fn a_broken_sample_does_not_panic_the_pause_search() {
+        let mut a = tone(5.0);
+        a[1234] = f32::NAN;
+        pause_points(&a);
     }
 
     fn seg(src: AudioSource, a: u64, b: u64, t: &str) -> Segment {
