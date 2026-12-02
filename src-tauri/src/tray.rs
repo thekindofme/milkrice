@@ -135,7 +135,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<TrayIcon> {
                 "open" => show_main(&app),
                 "update" => crate::updater::check(&app, true),
                 "quit" => {
-                    recorder::stop_and_wait(&app, std::time::Duration::from_secs(20));
+                    crate::plugins::stop_all_and_wait(&app, std::time::Duration::from_secs(20));
                     app.exit(0)
                 }
                 "stop" => {

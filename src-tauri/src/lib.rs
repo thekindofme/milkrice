@@ -1,6 +1,6 @@
 mod commands;
-mod export;
 mod ics;
+mod plugins;
 mod recorder;
 mod scheduler;
 mod state;
@@ -8,7 +8,6 @@ mod sync;
 mod tray;
 mod updater;
 
-use milkrice_core::store::Change;
 use state::AppState;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -39,12 +38,7 @@ pub fn run() {
         .manage(AppState::new(store))
         .setup(|app| {
             let handle = app.handle().clone();
-            let h = handle.clone();
-            handle.state::<AppState>().store.set_change_hook(move |c| match c {
-                Change::Content(id) | Change::Stopped(id) => export::schedule(&h, &id),
-                // A recording in progress isn't exported; its Stopped will be.
-                Change::Started(_) => {}
-            })?;
+            plugins::start(&handle)?;
             log::info!("{}", commands::build_summary(&handle.config().identifier));
             tray::init(&handle)?;
             migrate_login_item(&handle);
@@ -161,6 +155,7 @@ pub fn run() {
             commands::obsidian_vaults,
             commands::obsidian_export_all,
             commands::open_in_obsidian,
+            commands::plugin_status,
             commands::agents_status,
             commands::agent_connect,
             commands::sync_status,
@@ -185,7 +180,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => tray::show_main(app),
             RunEvent::ExitRequested { .. } => {
-                recorder::stop_and_wait(app, std::time::Duration::from_secs(20));
+                plugins::stop_all_and_wait(app, std::time::Duration::from_secs(20));
             }
             _ => {}
         });

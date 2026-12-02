@@ -1,5 +1,4 @@
 //! Self-update: check GitHub Releases for a newer signed build and install it after asking.
-use crate::recorder;
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
@@ -48,7 +47,7 @@ async fn run(app: &AppHandle, manual: bool) -> tauri_plugin_updater::Result<()> 
     log::info!("update installed, restarting");
     // Finish any recording in progress before relaunching.
     let a = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || recorder::stop_and_wait(&a, std::time::Duration::from_secs(20))).await;
+    let _ = tauri::async_runtime::spawn_blocking(move || crate::plugins::stop_all_and_wait(&a, std::time::Duration::from_secs(20))).await;
     app.restart();
 }
 

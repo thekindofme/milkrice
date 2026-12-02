@@ -2011,6 +2011,8 @@ function wireEvents() {
     if (back) { toast(back[1] === "mic" ? "Microphone is back" : "Call audio is back"); return; }
     toast(m, 5000);
   });
+  // Plugin text never goes through "warning", whose matching above would misread it.
+  listen("plugin-status", async (p) => { const s = await invoke("plugin_status", { id: p.id }).catch(fail); if (s?.last_error) toast(`Obsidian: ${s.last_error}`, 5000); });
   listen("events-updated", () => loadEvents());
   listen("sync-status", () => { if (S.view === "settings") loadSync(); });
   listen("engine", (e) => { if (!e.ready && e.error) toast(e.error, 5000); else if (e.ready) toast("Speech model ready"); });

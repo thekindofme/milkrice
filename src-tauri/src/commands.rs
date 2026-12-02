@@ -136,7 +136,7 @@ pub fn open_permission_settings(kind: String) -> R<()> {
 /// Screen & System Audio Recording only takes effect after a relaunch.
 #[tauri::command]
 pub fn restart_app(app: AppHandle) {
-    recorder::stop_and_wait(&app, std::time::Duration::from_secs(20));
+    crate::plugins::stop_all_and_wait(&app, std::time::Duration::from_secs(20));
     app.restart();
 }
 
@@ -940,30 +940,13 @@ pub fn obsidian_vaults() -> Value {
 /// Write every past meeting into the chosen vault/folder. Returns how many notes were written.
 #[tauri::command]
 pub async fn obsidian_export_all(app: AppHandle) -> R<usize> {
-    blocking(move || {
-        let state = app.state::<AppState>();
-        anyhow::ensure!(state.settings().obsidian.is_some(), "Choose an Obsidian vault or folder first.");
-        let mut n = 0;
-        for m in state.store.list_meetings(None, 100_000)? {
-            if crate::export::export_now(&app, &m.id)?.is_some() {
-                n += 1;
-            }
-        }
-        log::info!("exported {n} meetings to Obsidian");
-        Ok(n)
-    })
-    .await
+    blocking(move || crate::plugins::export_all(&app)).await
 }
 
 /// Open a meeting's note in Obsidian (falls back to the default Markdown app).
 #[tauri::command]
 pub async fn open_in_obsidian(app: AppHandle, id: String) -> R<()> {
-    let path = {
-        let a = app.clone();
-        let id2 = id.clone();
-        blocking(move || crate::export::export_now(&a, &id2)).await?
-    }
-    .ok_or("Turn on Obsidian export in Settings first.")?;
+    let path = blocking(move || crate::plugins::write_note(&app, &id)).await?;
     let url = format!(
         "obsidian://open?path={}",
         path.to_string_lossy().bytes().map(|b| match b {
@@ -976,6 +959,12 @@ pub async fn open_in_obsidian(app: AppHandle, id: String) -> R<()> {
         let _ = std::process::Command::new("/usr/bin/open").arg(&path).status();
     }
     Ok(())
+}
+
+/// A plugin's last problem, after a `plugin-status` event.
+#[tauri::command]
+pub fn plugin_status(app: AppHandle, id: String) -> R<Value> {
+    crate::plugins::status(&app, &id).map_err(e)
 }
 
 // ------------------------------------------------------------------ export

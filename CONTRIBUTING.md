@@ -24,6 +24,8 @@ The script runs `cargo tauri build --bundles app` with updater artifacts turned 
 {"bundle": {"createUpdaterArtifacts": false, "macOS": {"signingIdentity": "My Dev Cert"}}}
 ```
 
+Obsidian export runs in the `milkrice-cli` that sits beside the app binary (`Contents/MacOS` in the bundle, `target/<profile>/` in a checkout). The bundle builds it for you; for `cargo tauri dev`, build it first with `cargo build -p milkrice-core --bin milkrice-cli`, or the app reports that its command-line tool is missing.
+
 Release builds are described in [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Tests and checks
