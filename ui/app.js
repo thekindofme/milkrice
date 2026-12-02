@@ -20,7 +20,6 @@ const ICON = {
   play: '<svg viewBox="0 0 16 16"><path d="M5 3.5v9l7.5-4.5z" fill="currentColor"/></svg>',
   transcript: '<svg viewBox="0 0 16 16"><path d="M3 4h10M3 7h7M3 10h10M3 13h5"/></svg>',
   spark: '<svg viewBox="0 0 16 16"><path d="M8 1.5 9.4 6.6 14.5 8 9.4 9.4 8 14.5 6.6 9.4 1.5 8l5.1-1.4z"/></svg>',
-  send: '<svg viewBox="0 0 16 16"><path d="M2.5 8h10M8.5 4l4 4-4 4"/></svg>',
   dots: '<svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r=".8" fill="currentColor"/><circle cx="8" cy="8" r=".8" fill="currentColor"/><circle cx="12.5" cy="8" r=".8" fill="currentColor"/></svg>',
   copy: '<svg viewBox="0 0 16 16"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M3 10.5V3.8C3 3.3 3.3 3 3.8 3h6.7"/></svg>',
   people: '<svg viewBox="0 0 16 16"><circle cx="6" cy="5.5" r="2.3"/><path d="M2 13c.4-2.4 2-3.6 4-3.6s3.6 1.2 4 3.6M11 3.5a2.2 2.2 0 0 1 0 4.2M12.2 9.6c1.1.4 1.9 1.6 2 3.4"/></svg>',
@@ -74,6 +73,8 @@ function toast(msg, ms = 2600, action) {
   toast._t = setTimeout(() => t.classList.remove("show"), ms);
 }
 const fail = (e) => toast(String(e?.message ?? e));
+// A command that fails with nobody catching it would otherwise fail without a trace.
+window.addEventListener("unhandledrejection", (e) => fail(e.reason));
 
 // ------------------------------------------------------------------ formatting
 // Titles from calendars and AI suggestions can hold line breaks; a title is one line.
@@ -544,6 +545,7 @@ function renderBanner(force) {
 // ------------------------------------------------------------------ views
 function render(soft) {
   renderBanner();
+  if (S.view !== "note" && player.meeting) stopPlayer();
   $("#homeBtn").hidden = S.view === "home" || S.view === "onboarding";
   const v = $("#view");
   if (S.view === "onboarding") return renderOnboarding(v);
@@ -779,11 +781,8 @@ function renderNote(v, soft) {
   const aiEditing = S.editingAi === m.id && $("#aiEditor");
   // ...except when AI notes have just arrived: they replace the editor, so show them now.
   const aiArrived = S.tab === "notes" && m.enhanced && !S.showMine && !$("#aiNotes") && !aiEditing;
-  if (soft && !aiArrived && (editorFocused || askFocused || aiEditing || document.activeElement?.id === "titleInput")) {
-    const tr = $("#transcriptBox");
-    if (tr) tr.innerHTML = transcriptHtml(d);
-    const sp = $("#speakersBox");
-    if (sp) sp.innerHTML = speakersHtml(d);
+  if (soft && !aiArrived && (editorFocused || askFocused || aiEditing || lineEditing() || document.activeElement?.id === "titleInput")) {
+    redrawTranscript(d);
     const bz = $("#busyBox");
     if (bz) bz.innerHTML = busyHtml(d);
     return;
@@ -970,41 +969,55 @@ function speakersHtml(d) {
     + (hasUnknown ? `<button class="link" id="idSpeakers" style="margin-left:6px">${ICON.people} Identify speakers</button>` : "");
 }
 
-function audioBarHtml(d) {
-  if (!(d.audio || []).length) return "";
-  return `<div class="audio-bar"><audio id="meetingAudio" preload="metadata"></audio>
-    <button class="icon-btn" id="audioToggle" title="Play">${ICON.play}</button>
-    <span class="hint" id="audioPos">Recording kept on this Mac · click any timestamp to replay</span>
-    <span style="flex:1"></span><button class="link" id="audioDelete">Delete recording</button></div>`;
+const lineEditing = () => !!$('#transcriptBox [contenteditable="true"]');
+
+// Redraws the transcript in place. Skipped while a line is being edited, so the edit survives;
+// the next redraw catches up.
+function redrawTranscript(d) {
+  const tr = $("#transcriptBox");
+  if (!tr || lineEditing()) return;
+  tr.innerHTML = transcriptHtml(d);
+  const sp = $("#speakersBox");
+  if (sp) sp.innerHTML = speakersHtml(d);
+  // The audio bar is part of the transcript, so it was replaced too.
+  bindAudio();
 }
 
-// Play the kept recording from a transcript offset (recordings may be split by resumes).
-function playAt(ms) {
-  const parts = S.detail?.audio || [];
-  if (!parts.length) return;
-  let part = parts[0];
-  for (const p of parts) if (p.offset_ms <= ms) part = p;
-  const a = $("#meetingAudio");
-  if (!a) return;
-  const src = T.core.convertFileSrc(part.path);
-  const seek = () => { a.currentTime = Math.max(0, (ms - part.offset_ms) / 1000 - 0.5); a.play().catch(fail); };
-  if (a.dataset.src !== src) { a.dataset.src = src; a.src = src; a.addEventListener("loadedmetadata", seek, { once: true }); } else seek();
-}
-
-function bindAudio() {
-  const a = $("#meetingAudio");
-  if (!a) return;
-  const tg = $("#audioToggle");
-  tg.onclick = () => { if (!a.src) playAt(S.detail.segments[0]?.start_ms || 0); else if (a.paused) a.play(); else a.pause(); };
-  a.onplay = () => (tg.innerHTML = ICON.pause);
-  a.onpause = () => (tg.innerHTML = ICON.play);
-  a.ontimeupdate = () => { const el = $("#audioPos"); if (el) el.textContent = `Playing ${fmtTs(a.currentTime * 1000)}`; };
-  document.querySelectorAll("[data-play]").forEach((b) => (b.onclick = () => playAt(Number(b.dataset.play))));
-  $("#audioDelete").onclick = async () => {
-    if (!confirm("Delete this meeting's recording? The transcript and notes stay.")) return;
-    await invoke("delete_meeting_audio", { id: S.meetingId }).catch(fail);
-    S.detail.audio = []; render();
+function editLine(el) {
+  if (el.isContentEditable) return;
+  const seg = S.detail?.segments.find((x) => x.id === Number(el.dataset.seg));
+  if (!seg) return;
+  el.contentEditable = "true"; el.focus();
+  el.onblur = async () => {
+    el.onblur = null; el.contentEditable = "false";
+    const text = el.textContent.trim();
+    if (text !== seg.text) {
+      try { await invoke("update_segment", { id: seg.id, text }); seg.text = text; } catch (e) { fail(e); }
+    }
+    // Shows lines that arrived during the edit, and the saved text if the save failed.
+    if (S.detail) redrawTranscript(S.detail);
   };
+}
+
+async function identifySpeakers() {
+  toast("Working out who's who…");
+  try { await invoke("identify_speakers", { id: S.meetingId }); await refreshDetail(); toast("Speakers named"); } catch (e) { fail(e); }
+}
+
+// The transcript is redrawn in place as lines arrive, so these controls are handled on #view,
+// which outlives every redraw, instead of being bound to elements that get replaced.
+function bindTranscript() {
+  const v = $("#view");
+  v.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-speaker], #idSpeakers");
+    if (!t) return;
+    if (t.dataset.speaker) renameSpeaker(t.dataset.speaker);
+    else identifySpeakers();
+  });
+  v.addEventListener("dblclick", (e) => {
+    const el = e.target.closest("[data-seg]");
+    if (el) editLine(el);
+  });
 }
 
 function transcriptHtml(d) {
@@ -1132,18 +1145,6 @@ function bindNote(v) {
   const jl = $("#joinLink");
   if (jl) jl.onclick = (e) => { e.preventDefault(); T.opener?.openUrl(m.meeting_url).catch(() => window.open(m.meeting_url)); };
   $("#moreBtn").onclick = moreMenu;
-  v.querySelectorAll("[data-speaker]").forEach((b) => (b.onclick = () => renameSpeaker(b.dataset.speaker)));
-  const ids = $("#idSpeakers");
-  if (ids) ids.onclick = async () => {
-    toast("Working out who's who…");
-    try { await invoke("identify_speakers", { id: m.id }); await refreshDetail(); toast("Speakers named"); } catch (e) { fail(e); }
-  };
-  v.querySelectorAll("[data-seg]").forEach((el) => {
-    el.ondblclick = () => {
-      el.contentEditable = "true"; el.focus();
-      el.onblur = () => { el.contentEditable = "false"; invoke("update_segment", { id: Number(el.dataset.seg), text: el.textContent.trim() }); };
-    };
-  });
   v.querySelectorAll("[data-q]").forEach((b) => (b.onclick = () => askQuestion(b.dataset.q)));
 }
 
@@ -1284,7 +1285,6 @@ function dockHtml() {
   const r = S.rec;
   const here = S.view === "note" && S.detail;
   const recHere = r.recording && (!here || r.meeting_id === S.meetingId);
-  const bars = (n) => Array.from({ length: n }, () => "<b></b>").join("");
   if (r.recording) {
     return `<div class="dock recording">
       <span class="rec-live" title="${r.auto ? "Recording automatically (auto-record)" : "Recording"}"><span class="rec-dot"></span>REC${r.auto ? `<small>auto</small>` : ""}</span>
@@ -1529,9 +1529,10 @@ function renderSettings(v) {
   <div class="row"><div class="rl"><b>Microphone</b><span>Your voice is always labelled as you.</span></div><select class="field" id="micSel"><option value="">System default</option></select></div>
   <div class="row"><div class="rl"><b>Capture other participants</b><span>Transcribes everyone else on the call, not just you.</span></div>${sw("capture_system", s.capture_system)}</div>
   <div class="row"><div class="rl"><b>Recognise speakers</b><span>Tells voices apart locally; names come from the invite.</span></div>${sw("diarize", s.diarize)}</div>
-  <div class="row"><div class="rl"><b>Keep recordings</b><span>Off by default. When on, each meeting's audio is saved on this Mac (you left, the call right, ~20 MB/hour) so you can replay any moment from the transcript.</span></div>${sw("keep_audio", s.keep_audio)}</div>
+  <div class="row"><div class="rl"><b>Keep recordings</b><span>Off by default. When on, each meeting's audio is saved on this Mac (about 60 MB an hour) so you can replay any moment from the transcript.</span></div>${sw("keep_audio", s.keep_audio)}</div>
   ${s.keep_audio ? `<div class="row"><div class="rl"><b>Delete recordings after</b><span id="audioUsage">Transcripts and notes are always kept.</span></div>${seg("audio_retention_days", String(s.audio_retention_days), [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["0", "Never"]])}</div>` : ""}
   <div class="row"><div class="rl"><b>Your name</b><span>Used for your lines in transcripts.</span></div><input class="field" id="userName" value="${esc(s.user_name)}" placeholder="Me" /></div>
+  <p class="hint build-info" id="buildInfo">${buildInfoHtml()}</p>
   </div>`;
   v.innerHTML = h;
   bindSettings(v);
@@ -1799,8 +1800,6 @@ function bindSettings(v) {
   $("#tplDefault").onchange = (e) => saveSettings({ default_template: e.target.value });
   $("#micSel").onchange = (e) => saveSettings({ mic_device: e.target.value || null });
   $("#userName").onchange = (e) => saveSettings({ user_name: e.target.value.trim() });
-  const cc = $("#calConnect");
-  if (cc) cc.onclick = connectCalendar;
   bindPerms(v);
   const as = $("#autostartSw");
   const paintAs = (on) => { as.classList.toggle("on", on); as.setAttribute("aria-checked", String(on)); };
@@ -1871,7 +1870,7 @@ function renderOnboarding(v) {
     <h1>Notes that write themselves.<br>Audio never leaves your Mac.</h1>
     <p>Milkrice transcribes your meetings with an open model on this Mac and turns your rough jottings into clean notes. No account, no bots in your calls. To write the notes, the transcript text goes to the AI you choose — or stays here with Ollama.</p>
     <div class="steps" id="obModels">
-      <div class="step ${hasModel ? "done" : ""}"><span class="n">${hasModel ? "✓" : 1}</span><div><b>Download a speech model</b><span>${hasModel ? "Ready." : dling ? `Downloading ${esc(dling.name)}… ${pct}%` : "Parakeet v2 (451 MB) — fast and accurate for English."}</span></div>
+      <div class="step ${hasModel ? "done" : ""}"><span class="n">${hasModel ? "✓" : 1}</span><div><b>Download a speech model</b><span>${hasModel ? "Ready." : dling ? `Downloading ${esc(dling.name)}… ${pct}%` : "Parakeet v2 (661 MB) — fast and accurate for English."}</span></div>
         ${hasModel ? "" : dling ? `<div class="progress" style="width:120px"><i style="width:${pct}%"></i></div>` : `<div style="display:flex;gap:6px"><button class="btn small" id="obMore">Other models</button><button class="btn small primary" id="obDl">Download</button></div>`}</div>
       <div class="step ${permsOk ? "done" : ""}" style="grid-template-columns:28px 1fr"><span class="n">${permsOk ? "✓" : 2}</span><div><b>Let Milkrice listen</b><span>One click each — Milkrice opens the right switch for you.</span>
         <div class="perms-slot" style="margin-top:10px">${permsHtml()}</div></div></div>
@@ -1989,6 +1988,7 @@ async function finishOnboarding(keepTest) {
 }
 
 // ------------------------------------------------------------------ chrome
+bindTranscript();
 $("#newNote").onclick = async () => {
   try {
     const m = await invoke("create_meeting", { title: "" });
@@ -2029,20 +2029,17 @@ function wireEvents() {
     if (S.view === "note" && S.detail && p.meeting_id === S.meetingId) {
       // Mic lines are held briefly for echo checks, so arrivals can be out of order.
       const segs = S.detail.segments;
-      let i = segs.length;
-      while (i > 0 && segs[i - 1].start_ms > p.segment.start_ms) i--;
-      segs.splice(i, 0, p.segment);
+      // A refresh that ran since this line was sent may already have loaded it.
+      if (!segs.some((x) => x.id === p.segment.id)) {
+        let i = segs.length;
+        while (i > 0 && segs[i - 1].start_ms > p.segment.start_ms) i--;
+        segs.splice(i, 0, p.segment);
+      }
       if (S.tab === "transcript") {
-        const box = $("#transcriptBox");
-        if (box) {
-          const v = $("#view");
-          const atBottom = v.scrollHeight - v.scrollTop - v.clientHeight < 120;
-          box.innerHTML = transcriptHtml(S.detail);
-          const sp = $("#speakersBox");
-          if (sp) { sp.innerHTML = speakersHtml(S.detail); sp.querySelectorAll("[data-speaker]").forEach((b) => (b.onclick = () => renameSpeaker(b.dataset.speaker))); }
-          box.querySelectorAll("[data-speaker]").forEach((b) => (b.onclick = () => renameSpeaker(b.dataset.speaker)));
-          if (atBottom) v.scrollTop = v.scrollHeight;
-        }
+        const v = $("#view");
+        const atBottom = v.scrollHeight - v.scrollTop - v.clientHeight < 120;
+        redrawTranscript(S.detail);
+        if (atBottom) v.scrollTop = v.scrollHeight;
       }
     }
   });
@@ -2052,6 +2049,9 @@ function wireEvents() {
     const changed = r.recording !== S.rec.recording || r.paused !== S.rec.paused || r.meeting_id !== S.rec.meeting_id || r.system_audio !== S.rec.system_audio || !!r.auto !== !!S.rec.auto;
     if (!r.recording) S.autoTitle = null;
     const finishing = r.finishing;
+    // The call-audio capture hears everything this Mac plays, so replaying a recording while
+    // recording would put it in the transcript as "the others".
+    if (r.recording && !S.rec.recording && player.meeting) stopPlayer();
     S.rec = r;
     if (finishing) toast("Recording stopped");
     if (changed) { render(true); renderSidebar(); renderSysWarn(); if (!r.recording) { S.sysWarn = false; loadMeetings(); } }
@@ -2097,6 +2097,7 @@ function wireEvents() {
   try {
     wireEvents();
     [S.settings, S.perms, S.prompt] = await Promise.all([invoke("get_settings"), invoke("permissions"), invoke("current_prompt")]);
+    S.build = await invoke("get_build_info").catch(() => null);
     await Promise.all([loadMeetings(), loadModels(), loadEvents(), loadFolders()]);
     if (!S.settings.onboarded) { S.view = "onboarding"; S.vaults = await invoke("obsidian_vaults").catch(() => []); }
     render();

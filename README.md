@@ -2,7 +2,7 @@
 
 Local-first AI meeting notes for macOS, written in Rust. An open-source alternative to tools like Granola, with no account and no sign-up:
 
-- **Listens on your Mac.** It captures your mic ("Me") and system audio (everyone else on the call), then transcribes live with an **open-weights model you download once**. The model choice follows Handy: Parakeet v2/v3, Canary, Cohere Transcribe, Whisper, Moonshine and SenseVoice. Audio is never uploaded, and it's only kept on disk if you turn on **Keep recordings**.
+- **Listens on your Mac.** It captures your mic ("Me") and system audio (everyone else on the call), then transcribes live with an **open-weights model you download once**. The model choice follows Handy: Parakeet v2/v3, Canary, Whisper and Moonshine. Audio is never uploaded, and it's only kept on disk if you turn on **Keep recordings**.
 - **Knows who's talking.** A local speaker-embedding model (WeSpeaker ResNet34) separates the remote voices. Names come from the calendar invite and from cues in the conversation ("thanks, Priya"), and you can rename or merge speakers with a click.
 - **Hooks into your calendar.** It reads the calendars already synced to macOS (iCloud, Google, Exchange) through EventKit. You get a notification (and a "Next: … · Start notes" item in the menu bar) as a meeting starts, or it can record automatically. While auto-record is on, Milkrice shows it in the sidebar and menu bar, with a one-click "Turn off". It stops when the meeting is over and the room goes quiet. It also notices unscheduled Zoom, Teams, Webex, Slack and FaceTime calls that are using the mic.
 - **Writes your notes with the AI you already pay for.** It uses **Claude Haiku** through the Claude Code CLI or **Codex Luna** through the Codex CLI, reusing their existing subscription logins. A fully offline Ollama option is also available. No API keys are needed. You choose the provider once during setup and Milkrice remembers it. Until you do, nothing is sent to any AI and notes aren't written.
@@ -71,7 +71,7 @@ Milkrice checks GitHub for new releases shortly after launch (and from "Check fo
 
 ```
 crates/milkrice-core   the engine (no UI)
-  audio/             mic (cpal) + system audio (ScreenCaptureKit) → 16 kHz mono
+  audio/             mic (cpal) + system audio (Core Audio process tap, ScreenCaptureKit fallback) → 16 kHz mono
   vad.rs             adaptive energy VAD, cuts streams into utterances
   stt.rs, catalog.rs transcribe-rs engines + model catalog
   models.rs          download / unpack / delete models

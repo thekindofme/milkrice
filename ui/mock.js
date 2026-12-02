@@ -39,7 +39,7 @@
   const fcount = (id) => db.filed.filter(([, f]) => f === id).length;
   const foldersOf = (mid) => db.filed.filter(([m]) => m === mid).map(([, f]) => db.folders.find((x) => x.id === f)).filter(Boolean);
   const models = [
-    ["parakeet-v2", "Parakeet TDT 0.6B v2", "The sharpest English model for everyday meetings", 451, ["en"], 0.86, 0.86, false, true, true],
+    ["parakeet-v2", "Parakeet TDT 0.6B v2", "The sharpest English model for everyday meetings", 661, ["en"], 0.86, 0.86, false, true, true],
     ["parakeet-v3", "Parakeet TDT 0.6B v3", "Fast, accurate notes in 25 European languages", 456, ["en", "de", "fr"], 0.82, 0.86, false, true, true],
     ["canary-180m-flash", "Canary 180M Flash", "Tiny and instant, runs well on any hardware", 146, ["en", "de", "es", "fr"], 0.75, 0.92, true, true, false],
     ["whisper-medium", "Whisper Medium", "Broadest language coverage, a little slower", 469, Array(99).fill("x"), 0.78, 0.45, true, false, false],
@@ -129,6 +129,10 @@
     probe_mics: async () => { await new Promise(r=>setTimeout(r,1500)); return [{name:"MacBook Air Microphone",peak:0,digital_silence:true,error:null},{name:"AirPods Pro",peak:0.004,digital_silence:false,error:null},{name:"Shure MV7",peak:0.21,digital_silence:false,error:null}]; },
     calendar_sources: () => ({ feeds: [], calendars_with_events: ["Work"], event_count: 2 }),
     meeting_audio: ({id}) => id === "m1" ? [{offset_ms: 0, path: "/x/0.m4a"}] : [],
+    get_build_info: () => ({ version: "0.1.0", commit: "abc123def", branch: "claude/preview", dirty: true, built: "2026-12-02T01:00Z", dev: true, identifier: "computer.margin.app" }),
+    meeting_audio_peaks: ({id}) => id === "m1" ? [{offset_ms: 0, step_ms: 100,
+      mic: Array.from({length: 300}, (_, i) => (i >= 52 && i < 100) || (i >= 246 && i < 294) ? 150 + ((i * 37) % 80) : 20),
+      call: Array.from({length: 300}, (_, i) => (i < 48) || (i >= 118 && i < 166) || (i >= 185 && i < 233) ? 140 + ((i * 53) % 100) : 15)}] : [],
     audio_storage: () => ({ bytes: 48e6 }),
     obsidian_vaults: () => [{name:"second-brain", path:"~/Notes/second-brain"}],
     obsidian_export_all: () => 12,
@@ -141,7 +145,6 @@
     start_recording: ({ id }) => {
       emit("rec-state", { recording: true, meeting_id: id, paused: false, elapsed_ms: 0, system_audio: true });
       // Fake live transcript lines so the onboarding test and live views have something to show.
-      clearTimeout(db.fakeT);
       const lines = ["Testing, testing, one two three.", "Today I'm working on the onboarding flow.", "Milkrice should pick this up on its own."];
       lines.forEach((text, i) => setTimeout(() => {
         const seg = { id: 100 + i, start_ms: 1500 + i * 3500, end_ms: 4500 + i * 3500, source: "mic", speaker: "me", text };

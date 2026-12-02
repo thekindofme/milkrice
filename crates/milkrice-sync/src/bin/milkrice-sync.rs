@@ -58,7 +58,7 @@ fn pair_cmd(timeout_secs: u64) -> Result<()> {
 
 fn provider() -> Option<(llm::Provider, String)> {
     let store = Store::open_without_recovery(&paths::db_path()).ok()?;
-    let s: Value = serde_json::from_str(&store.get_setting("settings")?).ok()?;
+    let s: Value = serde_json::from_str(&store.get_setting("settings").ok()??).ok()?;
     let p: llm::Provider = serde_json::from_value(s.get("provider")?.clone()).ok()?;
     Some((p, s.get("provider_model").and_then(|m| m.as_str()).unwrap_or("").to_string()))
 }

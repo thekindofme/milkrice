@@ -55,7 +55,7 @@ COMMANDS_WITHOUT_UI_CALLER = {
 # size. When a file hits its ceiling, split it; raise the number only with a reason.
 DEFAULT_MAX_LINES = 900
 MAX_LINES = {
-    "ui/app.js": 2300,
+    "ui/app.js": 2100,
     "crates/milkrice-core/src/agents_install.rs": 1550,
     "site/css/site.css": 1100,
     "src-tauri/src/commands.rs": 1100,
@@ -101,7 +101,8 @@ def files_under(*prefixes: str, suffixes: set[str]) -> list[Path]:
 
 def check_commands() -> None:
     """Every `invoke("x")` in the UI has a registered Rust command, and the reverse."""
-    ui = read(ROOT / "ui/app.js")
+    # Every UI script except the design-preview stubs.
+    ui = "\n".join(read(p) for p in sorted((ROOT / "ui").glob("*.js")) if p.name != "mock.js")
     called = set(re.findall(r"""\binvoke\(\s*["']([a-z_0-9]+)["']""", ui))
     lib = read(ROOT / "src-tauri/src/lib.rs")
     m = re.search(r"generate_handler!\[(.*?)\]", lib, re.S)

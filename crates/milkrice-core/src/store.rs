@@ -499,13 +499,10 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn get_setting(&self, key: &str) -> Option<String> {
-        self.conn
-            .lock()
-            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+    /// `Ok(None)` means the key was never saved. A failed read is an error, never "not saved":
+    /// a caller that fell back to defaults would overwrite the stored value on its next save.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.lock().query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional()?)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
@@ -856,7 +853,7 @@ mod edge_tests {
         assert_eq!(m.ended_at, m.started_at);
         // Old data stays usable with the new features.
         assert_eq!(s.segments("old1").unwrap()[0].text, "hello from v1");
-        assert_eq!(s.get_setting("settings").as_deref(), Some("{\"language\":\"auto\"}"));
+        assert_eq!(s.get_setting("settings").unwrap().as_deref(), Some("{\"language\":\"auto\"}"));
         let f = s.create_folder("Clients").unwrap();
         assert!(FOLDER_COLORS.contains(&f.color.as_str()));
         s.set_meeting_folder("old1", &f.id, true).unwrap();
