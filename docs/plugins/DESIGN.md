@@ -601,6 +601,130 @@ Everything except the shell adapter, the UI and the sandbox enforcement lives in
 - Codex prompt injection in normal notes (`llm.rs:334-338`) exists today. Fix it separately before 0.2.
 - Can the macOS CI job cache a small speech model so a cut-down selftest runs in CI?
 
+## Wider extraction (plan)
+
+Status: plan, 2 Dec 2026, revised after two reviews. Baseline `1946ccf`. Yas chose to plan AI notes, names, calendar sources and other features as later plugins, and accepted deeper core changes. This section overrides "What I am not extracting" (:16), the boundary (:42) and the non-goals on synced writes and AI (:33, :34) **for first-party built-ins only**, and the inventory rows listed under "Edits this implies". Third-party plugins keep every v2 non-goal. Templates (:37, :493) are not affected: they stay in core.
+
+The plan in one paragraph: two features move. **`ics`** moves whole: fetching and parsing run in a sandboxed built-in with internet access. **`ai-notes`** moves as an orchestrator only. Building prompts and ordering the steps move to the plugin. Choosing the provider, calling it, enforcing locality, and every write to a synced field stay in core, and the host performs those writes itself when a reply arrives. Markdown, Ask's chat writes, structural 1:1 naming, templates, EventKit and the scheduler stay in core. Ask moves last, and only if phase 9 shows the orchestrator split is worth its cost.
+
+### The boundary rule, as it now stands
+
+A feature is a plugin if it only reads meeting data and acts outside the store. A **first-party** feature may also be a plugin if every synced value it causes comes from a host AI reply that the host writes itself (H4). In that case the plugin never sends a store write. A feature stays in core if any of these is true:
+
+- it is on the audio path, or needs data held only in memory (voice prints, `recorder.rs:343`);
+- it is a trust anchor: the updater, model hashes, permissions, **the AI provider choice and the locality rules** (`recorder.rs:377-381`, `llm.rs:336-350`);
+- it *is* the sync engine (deletion inference, Keychain), or it writes a synced field from data a plugin supplied;
+- an outage would cost the user a recording (scheduler decisions, call detection);
+- it needs macOS access the sandbox denies to every plugin, including built-ins from phase 4 (:435): EventKit, the CoreAudio HAL, the Keychain or the pasteboard.
+
+### New host capabilities
+
+Each capability lands in the phase of its first user. `plugin/mod.rs` is at 842 of its 900-line ceiling, so new code goes in new files: `plugin/action.rs` (H3), `plugin/ai.rs` (H4) and `core/sources.rs` (H6). No ceiling is raised.
+
+| # | Capability | Smallest shape | First user |
+|---|---|---|---|
+| H1 | Per-plugin dispatch and request scope | `Serve` already receives `&PluginId` (`plugin/mod.rs:68`), but `plugins.rs:41` ignores it, and `builtin::serve` answers any request from any plugin. That includes the `export_path` write for any `FileWritten` (`builtin/mod.rs:35-50`). Fix: `builtin::Manifest` (`builtin/mod.rs:13-17`) gains `network` and `requests`, the request kinds that plugin may send. The host refuses any other request with a `reply` error. `obsidian` = {`meeting.get`, `file.written`}, network none. `ics` = {`events`, `feed.error`}, internet, and **no** meeting, transcript, folder or chat reads. `ai-notes` = {`meeting.get`, H5 reads, `ai.complete`}, network none. | ics |
+| H2 | `RunMode::OnRequest` | No `Content` events. Today every enabled plugin gets every change (`plugin/mod.rs:332-354`). The plugin starts only for H3 or H6 and stops after `Limits.idle` (30 s, `plugin/mod.rs:113`). | ics |
+| H3 | Actions: `Host::run_action(id, action, meeting_id?, args?, deadline) -> Receiver<Result<Option<Value>>>` | **Not built on `run_now`.** `run_now` (`plugin/mod.rs:360-385`) goes through the changed map. That map keeps one entry per meeting (`changed.rs:42-48`), so two actions on one meeting would merge. It refuses a meeting being recorded (`changed.rs:43`). It retries through `cut_event` up to `event_tries = 3` (`supervise.rs:306-316`, `plugin/mod.rs:110`), which could send a transcript to a cloud provider again. Its `Outcome` has no slot for data (`plugin/mod.rs:167-172`). Instead, each plugin gets its own action table in `plugin/action.rs`. An action is sent at once as `ToPlugin::Action` (`protocol.rs:21-27`), which gains `args`, with a fresh `seq`. The host does not wait for an earlier action's `done`. `Done` gains `data` and `error` (`protocol.rs:69`). An action is sent **exactly once**: if the plugin dies, every live action ends `Failed` and is never resent. Actions are not coalesced and not gated on recording. The caller's deadline counts from `run_action` and the host enforces it. When it passes, the action ends `Failed("timed out")` and is dead (see H4). At most 8 live actions per plugin. Past that, `run_action` returns `Busy` at once rather than queueing silently. | ics (`test_feed`) |
+| H4 | Host AI with write-on-reply: `ai.complete {id, action, purpose, meeting_id?, system, prompt}` → `reply {text}` or a typed error | **Gate.** Refused with `AiUnavailable` when `settings.provider` is `None`, as `provider()` does (`recorder.rs:377-381`). Never falls back to `llm::detect()`. `selftest_provider` (`recorder.rs:396-399`) stays core and Debug/`MILKRICE_SELFTEST`-only. Refused with `NoAction` unless `action` names a live H3 action of this plugin, so a plugin cannot start an AI pass on its own. Core's existing checks (`run_ai && auto_enhance && provider`, `recorder.rs:347`) run **before** `run_action`. **Budget.** `purpose` is an enum, and each action kind allows a fixed set, at most one request per purpose: `after_meeting` {Speakers, Title, Notes, Folder}, `enhance` {Notes}, `identify` {Speakers}, `ask` {Ask}, `ask_all` {AskAll}. Anything else gets `AiBudget` and nothing is spawned. So one `after_meeting` sends the transcript at most 4 times, as today, and a plugin that loops on `ai.complete` is cut off at the fifth request. **Pre-check.** Title and Folder re-run their guards before spawning, so a call that could not be written is never made: the title is still empty or "New note" (`recorder.rs:503`), and the folder guards at `recorder.rs:193-196`. **Run.** One host thread per request calls `llm::complete` unchanged (`llm.rs:353`) with `REQUEST_TIMEOUT` (240 s, `llm.rs:35`). At most 2 run per plugin; more wait in a FIFO and are not rejected. The reply goes back through the supervisor's command channel (`plugin/mod.rs:325`), never through the reader thread, because `Serve` runs there (`plugin/mod.rs:66-67`). **Write on reply.** If the action is still live when `llm::complete` returns, the host writes the reply, keyed by purpose, before it answers the plugin: Notes → `Store::set_ai_notes(id, reply, llm::provenance(p, model))`, written verbatim with the provenance in one place (`llm.rs:218`, replacing the copy at `recorder.rs:546-550`). Title → `Store::set_ai_title`, which applies today's first-line, trim and under-90 rule (`recorder.rs:507-508`) and re-checks "empty or New note" at write time. Speakers → `core::speakers::apply_guesses(id, llm::parse_speaker_map(reply), rule)`. `parse_speaker_map` already drops `me`, empty values and names of 80 characters or more (`llm.rs:603`). The rule is `Fill` for `after_meeting` (`recorder.rs:487`) and `Reguess` for `identify` (`commands.rs:815`). Folder → `Store::set_ai_folder_hint`, matching the answer against folder names as `recorder.rs:220-224` does. Ask and AskAll write nothing. The plugin gets the reply text, plus `written: n` for Speakers. **Busy.** The host sets the meeting's busy label from the purpose of the request in flight: "Recognising speakers", "Naming", "Writing notes" (`recorder.rs:480, 502, 518`). It clears the label when the request ends, so a dead plugin can't leave a stuck spinner. **Dead action.** Once an action has timed out, failed or lost its plugin, any reply for it is discarded unwritten, and any new request carrying its id gets `NoAction`. A CLI already running is not killed: `llm::complete` has no cancel hook, so it ends within its own 240 s, and the phase-2 runner kills its group on every exit. First-party plugins only. | ai-notes |
+| H5 | Reads for `ai-notes` | `meeting.get` exists (`builtin/mod.rs:37-41`). New: `folders.list`, which returns `store.list_folders()` and the `(folder_id, title)` pairs from `store.filed_notes()` as stored (`store.rs:575, 656`). The plugin picks 4 per folder. `meetings.list {query?, limit <= 50}` is `store.list_meetings`, which `ask_all` uses (`commands.rs:866, 873`). `chats.get {meeting_id}`. No chat writes: see Ask below. | ai-notes |
+| H6 | Source snapshots | The core `SourceCache` (`core/sources.rs`, in memory) holds the last good events per feed, and the scheduler reads it every 60 s as now (`scheduler.rs:143`). The host sends `sources.refresh {id, from, to}` at the feed TTL (600 s, `src-tauri/src/ics.rs:27`), on a Settings change and for `test_feed`, **not** every 60 s, so the plugin is spawned at most once per TTL and each feed is fetched no more often than today. Deadline: 20 s per feed (the fetch timeout, `ics.rs:18`) plus 10 s. The plugin answers `events {id, feed, events}` or `feed.error {id, feed, error}` for each feed, then `done`. Before anything reaches the cache, the host enforces: at most 2000 events per feed; titles cut to one line and 200 characters; at most 200 attendees; `start < end`, inside `[from - 1 d, to + 1 d]`; every id starts with `ics:`. **Ids are kept byte for byte.** Today's ids are `ics:<uid>@<ts>` (`ics.rs:368`). They are stored in `event_flags` (`store.rs:148`) and in `meetings.event_id` (`recorder.rs:113`), and `follow_moved_event` matches on `event_base` (`scheduler.rs:30-55`). The `ics:` prefix is reserved to the `ics` plugin, and EventKit ids never use it. A golden test compares the plugin's ids with today's parser on the same fixture. **Staleness.** A `feed.error` drops that feed's events, as today (`src-tauri/src/ics.rs:44-48, 55-57`). A plugin failure (crash, timeout, spawn or sandbox failure) keeps the last good snapshot. That snapshot can always follow or stop a recording in progress, but it can **start** a new auto-recording only while it is under 2 h old. A scheduler test covers an event cancelled in the feed during a plugin outage. | ics |
+| H7 | A bundled `network = internet` plugin | One `FIRST_PARTY_NETWORK` entry for `ics`, with its reason. The repo check also fails if that manifest's `requests` include any meeting, transcript, folder or chat read. This reverses ":463 nothing bundled may be on that list" and **needs Yas's sign-off**. `APP_HOSTS` is unchanged: the feed URL is the user's. If the phase-4 self-test fails, `ics` follows :443 and runs unsandboxed. That is exactly today's exposure, because core fetches and parses feeds in-process today (`src-tauri/src/ics.rs:44`). | ics |
+
+**Deferred until a plugin needs them (rule 1):** `ai.cancel` and a cancellable `llm::complete` (no UI cancels generation; `#aiCancel` only closes the editor, `app.js:816, 1129`); `ai.stream`; a `call.detected` hint; a stop hint; a non-synced `speaker_proposals` table.
+
+**Prompt size.** A plugin-to-host line is capped at 256 KiB (`plugin/mod.rs:123`). `enhance_prompt` and `ask_prompt` add `m.notes` uncapped (`llm.rs:496, 506-511`), so a long pasted note would turn `ai.complete` into a bad message where today it works. Phase 7 caps notes inside the prompt builders, once, in `llm.rs`. The test uses 300 KB of notes plus a 60 000-character CJK transcript, and the encoded `ai.complete` must fit under `line_max`.
+
+**Sync contract.** Every synced value comes from core code. AI replies are written by the host's H4 thread through `Store` methods. These are new methods in `store/ai.rs` beside `store/change.rs`, because `store.rs` is at 1073 of 1100 lines. Each method holds the connection lock (`store.rs:98`) across its read-check-write and raises the `Change` after releasing it, for the reason `store/change.rs:122-123` gives. There is no store-write thread and no `origin` (both are in the v2 design, :192, but neither is built). `local_fields` reads the Store on every pass (`desktop.rs:248-256`), so the wire bytes, file names and merge rules don't change: no format bump and no new vectors. A golden test asserts that an `after_meeting` run through the plugin produces the same sync record as today's in-core path, using a fake `sh` provider. If that golden ever has to change, it is a format change.
+
+### Features
+
+| Feature (code) | Verdict | Phase | Needs | When the plugin is down |
+|---|---|---|---|---|
+| ICS feeds (`core/ics.rs`, `src-tauri/src/ics.rs`) | built-in `ics`. Parsing and fetching move unchanged. `src-tauri/src/ics.rs` is deleted except the Settings plumbing | 8 | H1, H2, H3, H6, H7 | The last snapshot follows and stops recordings, and starts new ones only while under 2 h old. Then the status reads "ICS: Not updated since …". EventKit is unaffected |
+| AI notes, titles, speaker guesses, folder pick (`recorder.rs:188-237, 469-553`, `commands.rs:776-831`) | `ai-notes`, actions `after_meeting`, `enhance`, `identify`. Moves out: orchestration and prompt assembly. Stays in core: provider, `complete`, parsing, guards and writes (H4) | 9 | H1-H5 | Transcript and user notes as today, plus the existing "AI notes: …" warning (`recorder.rs:349`). Regenerate and Identify show "AI notes: …" toasts. An iPhone request goes to `failed` and is retried at relaunch (`sync.rs:131-133`) |
+| Ask / Ask all (`commands.rs:834-892`) | `ai-notes` actions `ask` and `ask_all`. The command appends the user's question before `run_action`, as today (`commands.rs:854`). It then appends the H4 reply returned in `data` and returns it, so the signatures and JS don't change | 10 (optional) | H3, H4, H5 | The error toast it shows today (`app.js:1168`) |
+| Structural 1:1 naming (`recorder.rs:439-466`) | **stays core** in `core::speakers`. It uses no AI and runs at every stop through `tidy_speakers` (`recorder.rs:434`), including with no provider, at quit (`recorder.rs:371-374`) and in Identify's no-AI shortcut (`commands.rs:799`) | 7 | none | n/a |
+| Markdown copy/save (`commands.rs:973-1015`) | **stays core**. It is a pure function plus one file write. Extracting it gains no isolation and adds a spawn on first click and a WKWebView clipboard-after-await risk | — | — | — |
+| Note templates (`llm.rs:413-421`) | **stay core**. They shape the synced `enhanced`, and `builtin::Manifest` has no field to carry them | — | — | — |
+| Consent notice | new plugin, as already planned | 5 | `recording.started`, `notify` | Nothing shown; recording unaffected |
+| EventKit (`calendar.rs`) | stays core; see "a decision, not a phase" below | — | a sandbox carve-out and a calendar entitlement on `milkrice-cli` | — |
+
+**Concurrency inside `ai-notes`.** Today each AI command runs on its own blocking thread (`commands.rs:776-892`, `sync.rs:121`). The obsidian loop handles one message at a time (`obsidian.rs:62-104`); `ai-notes` must not copy it. Its stdin thread only routes: each H3 action runs on its own worker thread, and H4 replies are matched to it by `id`. A test sends an Ask during a slow `after_meeting` (fake provider sleeping 90 s) and expects the Ask's answer within one provider round-trip.
+
+**Deadlines that callers pass to H3.** `after_meeting` and the iPhone request: 4 × 240 + 60 = 1020 s. `enhance`, `identify`, `ask`, `ask_all`: 240 + 60 = 300 s. `test_feed`: 30 s. The iPhone request already runs on its own spawned thread (`sync.rs:121`), so blocking it for 1020 s holds up nothing else. sync.rs keeps its "notes unchanged" check (`sync.rs:125-129`).
+
+### Extraction order (phases 7+)
+
+| Phase | Work | Depends on | Linux-testable |
+|---|---|---|---|
+| 7 | **Core groundwork, no plugin. Each item is its own PR.**<br>• `core::speakers`: `rename`, `apply_guesses{Fill, Reguess}` (read-check-write under one lock, so a rename made during an AI call survives; the race test fails on today's `commands.rs:797→825` and `recorder.rs:484-496`), `name_by_structure`, and a relabel that propagates errors instead of `let _ =` (`recorder.rs:413-434`).<br>• `Store::set_ai_notes`, `set_ai_title`, `set_ai_folder_hint` in `store/ai.rs`, called by today's in-core paths first.<br>• The notes cap in `llm.rs` prompt builders.<br>• EventKit and ICS refresh move off the scheduler thread (`scheduler.rs:143-145`, today up to 20 s per feed), into `SourceCache`; a 10 MB ICS body cap (`ics.rs:28`, `resp.text()` is unbounded). | phase 2 | yes |
+| 8 | `ics` built-in with H1, H2, H3, H6, H7 | phases 4 and 7, and Yas's sign-off on H7. Without that sign-off, ICS stays core and H1-H3 land in phase 9 instead | yes; network denial is tested on macOS |
+| 9 | `ai-notes`: `after_meeting`, `enhance`, `identify`, with H4 and H5. Prompt goldens and store-state goldens are captured from today's code before anything moves | phase 7, and H1-H3 (from phase 8 or added here) | yes, with a fake `sh` provider |
+| 10 | Ask and Ask all, at parity. Optional: do it only if phase 9 shows that the orchestrator split pays for itself | phase 9 | yes |
+| — | EventKit as a plugin. A decision, not a phase | a macOS TCC probe with an entitled CLI (`sign-cli.sh:12` signs without entitlements), and Yas accepting that :469 narrows to "plugins you added" | no |
+
+Separate tech-debt PRs, not prerequisites: a deadline on `agents_install::run_cli` (`crates/milkrice-core/src/agents_install.rs:597-603`), and logging the dropped join at `src-tauri/src/updater.rs:50`.
+
+### What stays core
+
+| Feature | Why |
+|---|---|
+| Capture, VAD, STT, session, live diarizer, kept audio | audio path |
+| Voice-print tidy-up and structural 1:1 naming (`core::speakers`) | voice prints are only in memory (`recorder.rs:343`); naming runs at every stop with no AI |
+| Speaker rename and merge (`commands.rs:704`) | the user's write path; shares `core::speakers` with H4 |
+| AI provider layer: `complete`, `provenance`, `parse_speaker_map`, prompt builders, `TEMPLATES` | the locality trust anchor; the source of every synced AI value |
+| Markdown copy/save | no isolation gain (rule 1) |
+| Local folder suggester (`folders.rs`) | no AI; runs on every refresh |
+| Scheduler decisions, call detection (`detect.rs`) | an outage would cost a recording; coreaudiod is denied (:435) |
+| EventKit (`calendar.rs`) | CalendarAgent is denied (:435); the public claim at :469 |
+| iPhone sync | deletion inference (`desktop.rs:395-401`), vault key in the Keychain |
+| Updater, models, catalog, CLI/MCP, agents installer, store, permissions | trust anchors, or already out of process |
+
+### Risks
+
+| Risk | Mitigation |
+|---|---|
+| A transcript resent to a cloud provider by a retry | H3 sends each action once; H4 allows one request per purpose per action. Tests: kill `ai-notes` mid-`after_meeting` and count provider calls; a plugin looping on `ai.complete` is cut off at the budget |
+| A late reply written after the caller gave up (the iPhone shows `failed`, then notes appear) | Dead actions discard replies unwritten. Test: a provider that answers after the action deadline writes nothing |
+| A plugin writing meeting A's notes into meeting B, or text no provider returned | Impossible by construction: the plugin sends no store writes. The host writes the reply to the request's own `meeting_id` |
+| An AI CLI still running for up to 240 s after a dead action | Accepted. That is today's behaviour on quit; the phase-2 runner reaps it. A cancel hook waits for a user (deferred list) |
+| A 1:1 rename lost during an AI call | `apply_guesses` in phase 7, with a race test |
+| Behaviour change: the title guard moves to write time | A title the user types during the call now wins. Own test and a changelog line. Regenerate never writes the title; it does overwrite a user-edited `enhanced`, as today (`recorder.rs:543`) |
+| Guessed names reach the iPhone and the vault before the user confirms them | Kept for parity. **Decision for Yas:** a non-synced proposals table would change what users see |
+| Two speaker rules (`recorder.rs:487` vs `commands.rs:815`) | Kept as `Fill` and `Reguess`, with goldens. Unifying them is a separate behaviour change |
+| A plugin-supplied event title becomes the synced meeting title (`recorder.rs:111`) | H6 sanitises it; only core calls `Store::create_meeting` |
+| A stale ICS snapshot starts the mic for a cancelled event | The 2 h start window, plus a scheduler test |
+| ICS ids change and orphan `event_flags` | Ids kept byte for byte, plus a golden test |
+| A bundled plugin with internet access reads meetings | H1 scope plus the repo check; a host test asserts that `meeting.get` and `meetings.list` from `ics` are refused |
+| Respawn churn | H6 refreshes at the TTL. Test: 30 simulated minutes give at most 3 spawns and 3 fetches per feed |
+| Error text changes: "AI notes: …" prefixes on Regenerate and Identify toasts | Toast rule (:351); listed in the changelog |
+| Line ceilings: `store.rs` 1073/1100, `app.js` 2055/2100, `plugin/mod.rs` 842/900 | New code goes only in new files; no JS changes |
+
+### Edits this implies elsewhere in this file
+
+- `:3`: "Nothing in it is built yet" is stale; phases 0-2 have landed.
+- `:16`, `:42`: point at this section's boundary rule.
+- `:33`, `:34`: become "third-party only; first-party AI goes through H4". `:37` and `:493` are unchanged.
+- `:463`: gains the `ics` exception (H7), pending sign-off.
+- Deadlines table (:301-313): add H3 (caller-set, host-enforced, action dead on expiry), H4 (240 s per request, 2 in flight per plugin) and H6 (20 s per feed + 10 s).
+- Inventory: `:482`, `:483`, `:484` and `:486` point here. `:491` gains the current lines (`commands.rs:973-1015`). `:492` names the deleted `src-tauri/export.rs`.
+
+### Review notes
+
+**Accepted:** H3 has its own action path instead of `run_now`; per-action AI budgets and host-enforced deadlines; Notes bound to the AI reply (taken further: see below); ICS ids kept byte for byte; H5 runs under the Store lock, with no "store-write thread" or "origin"; structural naming and Markdown stay core; refresh at the TTL rather than every 60 s; Title sanitising in core; the provider gate; per-built-in sandbox and request scope; the 2 h start window; `ai.cancel` dropped; the event-clock pause dropped (every `ai-notes` entry point is an action, which has no event clock); no persisted `SourceCache`; phase 7 trimmed; templates stay core; the prompt-size cap; the Regenerate wording; raw `folders.list`; the iPhone thread wording.
+
+**Changed beyond the reviews:**
+- The H5 `meeting.write` API is gone. Once Notes had to be the host's stored reply, Title, Speakers and Folder followed the same logic, and an explicit write that may only echo a stored reply is a wrapper that just forwards (rule 1). The host writes on reply, keyed by purpose.
+- H7 `Progress` is gone. The host derives the busy label from the purpose of the request in flight.
+- `chat.append` is gone. Ask's chat rows are written by the command, as today.
+
+**Rejected:**
+- **A cancellable `llm::complete`, with Ollama handling and "no pid remains" tests on cancel** (review 1). No user can cancel, and a dead action's reply is already discarded unwritten. The remaining cost is up to 240 s of a CLI running, which is today's behaviour. It can be added when a cancel button exists.
+- **Restarting the plugin when an action dies** (review 1). That would kill concurrent actions, such as an Ask, to stop work that can no longer write anything or spend more budget.
+- **Refusing the unsandboxed fallback for `ics`** (review 1). The fallback equals today's in-process exposure, and refusing it would break feeds on Macs where the self-test fails. The repo check and H1 scope still keep `ics` away from meeting data.
+- **Scheduler goldens and a pure `core/schedule.rs`** (original plan). Nothing depends on them. The one new scheduler rule, the 2 h start window, gets its own test.
+
 ## Appendix: Review notes
 
 **Accepted, all blocking issues:**
