@@ -15,7 +15,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 /// How long Open in Obsidian waits for the note to be written.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
-/// The most plugins add to quitting or restarting.
+/// How long plugins get to exit when the app quits or restarts before their groups are
+/// SIGKILLed. Reaping them can add the host's reap time to that.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
 
 pub struct Plugins {
@@ -199,8 +200,8 @@ pub fn write_note(app: &AppHandle, id: &str) -> Result<PathBuf> {
 }
 
 /// Finish any recording and stop every plugin before the app exits or restarts. The two waits
-/// overlap, so plugins add at most `QUIT_GRACE` to quitting, and nothing while a recording is
-/// finishing.
+/// overlap, so plugins add at most `QUIT_GRACE` plus the reap time to quitting, and nothing while
+/// a recording is finishing.
 pub fn stop_all_and_wait(app: &AppHandle, recording: Duration) {
     let h = app.clone();
     let deadline = Instant::now() + QUIT_GRACE;
