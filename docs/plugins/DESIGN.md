@@ -605,6 +605,8 @@ Everything except the shell adapter, the UI and the sandbox enforcement lives in
 
 Status: plan, 2 Dec 2026, revised after two reviews. Baseline `1946ccf`. Yas chose to plan AI notes, names, calendar sources and other features as later plugins, and accepted deeper core changes. This section overrides "What I am not extracting" (:16), the boundary (:42) and the non-goals on synced writes and AI (:33, :34) **for first-party built-ins only**, and the inventory rows listed under "Edits this implies". Third-party plugins keep every v2 non-goal. Templates (:37, :493) are not affected: they stay in core.
 
+**Decided 2 Dec 2026: ICS stays in core.** Yas declined internet access for a bundled plugin, so phase 8 is dropped, H1 to H3 land in phase 9 with `ai-notes`, and H2, H6 and H7 are not built. The `ics` rows below are kept as the record of what was weighed.
+
 The plan in one paragraph: two features move. **`ics`** moves whole: fetching and parsing run in a sandboxed built-in with internet access. **`ai-notes`** moves as an orchestrator only. Building prompts and ordering the steps move to the plugin. Choosing the provider, calling it, enforcing locality, and every write to a synced field stay in core, and the host performs those writes itself when a reply arrives. Markdown, Ask's chat writes, structural 1:1 naming, templates, EventKit and the scheduler stay in core. Ask moves last, and only if phase 9 shows the orchestrator split is worth its cost.
 
 ### The boundary rule, as it now stands
@@ -641,7 +643,7 @@ Each capability lands in the phase of its first user. `plugin/mod.rs` is at 842 
 
 | Feature (code) | Verdict | Phase | Needs | When the plugin is down |
 |---|---|---|---|---|
-| ICS feeds (`core/ics.rs`, `src-tauri/src/ics.rs`) | built-in `ics`. Parsing and fetching move unchanged. `src-tauri/src/ics.rs` is deleted except the Settings plumbing | 8 | H1, H2, H3, H6, H7 | The last snapshot follows and stops recordings, and starts new ones only while under 2 h old. Then the status reads "ICS: Not updated since …". EventKit is unaffected |
+| ICS feeds (`core/ics.rs`, `src-tauri/src/ics.rs`) | **stays core** (decided 2 Dec). Phase 7's off-scheduler refresh and 10 MB body cap still apply | — | — | — |
 | AI notes, titles, speaker guesses, folder pick (`recorder.rs:188-237, 469-553`, `commands.rs:776-831`) | `ai-notes`, actions `after_meeting`, `enhance`, `identify`. Moves out: orchestration and prompt assembly. Stays in core: provider, `complete`, parsing, guards and writes (H4) | 9 | H1-H5 | Transcript and user notes as today, plus the existing "AI notes: …" warning (`recorder.rs:349`). Regenerate and Identify show "AI notes: …" toasts. An iPhone request goes to `failed` and is retried at relaunch (`sync.rs:131-133`) |
 | Ask / Ask all (`commands.rs:834-892`) | `ai-notes` actions `ask` and `ask_all`. The command appends the user's question before `run_action`, as today (`commands.rs:854`). It then appends the H4 reply returned in `data` and returns it, so the signatures and JS don't change | 10 (optional) | H3, H4, H5 | The error toast it shows today (`app.js:1168`) |
 | Structural 1:1 naming (`recorder.rs:439-466`) | **stays core** in `core::speakers`. It uses no AI and runs at every stop through `tidy_speakers` (`recorder.rs:434`), including with no provider, at quit (`recorder.rs:371-374`) and in Identify's no-AI shortcut (`commands.rs:799`) | 7 | none | n/a |
@@ -659,8 +661,8 @@ Each capability lands in the phase of its first user. `plugin/mod.rs` is at 842 
 | Phase | Work | Depends on | Linux-testable |
 |---|---|---|---|
 | 7 | **Core groundwork, no plugin. Each item is its own PR.**<br>• `core::speakers`: `rename`, `apply_guesses{Fill, Reguess}` (read-check-write under one lock, so a rename made during an AI call survives; the race test fails on today's `commands.rs:797→825` and `recorder.rs:484-496`), `name_by_structure`, and a relabel that propagates errors instead of `let _ =` (`recorder.rs:413-434`).<br>• `Store::set_ai_notes`, `set_ai_title`, `set_ai_folder_hint` in `store/ai.rs`, called by today's in-core paths first.<br>• The notes cap in `llm.rs` prompt builders.<br>• EventKit and ICS refresh move off the scheduler thread (`scheduler.rs:143-145`, today up to 20 s per feed), into `SourceCache`; a 10 MB ICS body cap (`ics.rs:28`, `resp.text()` is unbounded). | phase 2 | yes |
-| 8 | `ics` built-in with H1, H2, H3, H6, H7 | phases 4 and 7, and Yas's sign-off on H7. Without that sign-off, ICS stays core and H1-H3 land in phase 9 instead | yes; network denial is tested on macOS |
-| 9 | `ai-notes`: `after_meeting`, `enhance`, `identify`, with H4 and H5. Prompt goldens and store-state goldens are captured from today's code before anything moves | phase 7, and H1-H3 (from phase 8 or added here) | yes, with a fake `sh` provider |
+| 8 | Dropped: ICS stays core (decided 2 Dec) | — | — |
+| 9 | `ai-notes`: `after_meeting`, `enhance`, `identify`, with H4 and H5. Prompt goldens and store-state goldens are captured from today's code before anything moves | phase 7, and H1-H3, added here | yes, with a fake `sh` provider |
 | 10 | Ask and Ask all, at parity. Optional: do it only if phase 9 shows that the orchestrator split pays for itself | phase 9 | yes |
 | — | EventKit as a plugin. A decision, not a phase | a macOS TCC probe with an entitled CLI (`sign-cli.sh:12` signs without entitlements), and Yas accepting that :469 narrows to "plugins you added" | no |
 
@@ -706,7 +708,7 @@ Separate tech-debt PRs, not prerequisites: a deadline on `agents_install::run_cl
 - `:3`: "Nothing in it is built yet" is stale; phases 0-2 have landed.
 - `:16`, `:42`: point at this section's boundary rule.
 - `:33`, `:34`: become "third-party only; first-party AI goes through H4". `:37` and `:493` are unchanged.
-- `:463`: gains the `ics` exception (H7), pending sign-off.
+- `:463`: unchanged; no bundled plugin gets internet access (decided 2 Dec).
 - Deadlines table (:301-313): add H3 (caller-set, host-enforced, action dead on expiry), H4 (240 s per request, 2 in flight per plugin) and H6 (20 s per feed + 10 s).
 - Inventory: `:482`, `:483`, `:484` and `:486` point here. `:491` gains the current lines (`commands.rs:973-1015`). `:492` names the deleted `src-tauri/export.rs`.
 
