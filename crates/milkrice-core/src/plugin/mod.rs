@@ -497,11 +497,11 @@ impl Supervisor<'_> {
             Ok(h) => {
                 self.retired.push(h);
                 p.spawning = true;
-                p.machine.spawning();
+                p.machine.spawning(now);
             }
             Err(e) => {
                 log::warn!("plugin {}: could not start a thread: {e}", p.spec.id.as_str());
-                p.machine.spawning();
+                p.machine.spawning(now);
                 p.machine.spawn_failed(now);
             }
         }
@@ -525,7 +525,14 @@ impl Supervisor<'_> {
     }
 
     fn act(&mut self, i: usize, a: Act, now: Instant) {
-        let Some(r) = &mut self.slots[i].run else { return };
+        let p = &mut self.slots[i];
+        if a == Act::Forget {
+            // A new generation, so `note` kills whatever the old spawn thread reports.
+            p.spawning = false;
+            p.gen += 1;
+            return;
+        }
+        let Some(r) = &mut p.run else { return };
         match a {
             Act::Kill => {
                 proc::warn_err("kill a plugin", proc::killpg(r.pgid, libc::SIGKILL));
@@ -538,6 +545,7 @@ impl Supervisor<'_> {
                     r.killed_at.get_or_insert(now);
                 }
             }
+            Act::Forget => {}
         }
     }
 

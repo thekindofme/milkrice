@@ -15,7 +15,8 @@ pub(crate) enum Retry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Idle,
-    Spawning,
+    /// Waiting for the spawn thread to report, until the handshake deadline.
+    Spawning { until: Instant },
     Starting { until: Instant },
     Ready,
     /// Waiting for the process to go; `then` is where the plugin goes once it has.
@@ -38,6 +39,8 @@ pub(crate) enum Act {
     Shutdown,
     /// SIGKILL the process group.
     Kill,
+    /// Stop waiting for the spawn thread: a process it reports later is killed.
+    Forget,
 }
 
 struct Event {
@@ -89,7 +92,7 @@ impl Machine {
     pub(crate) fn status(&self) -> Status {
         let state = match self.phase {
             Phase::Idle => State::Idle,
-            Phase::Spawning | Phase::Starting { .. } => State::Starting,
+            Phase::Spawning { .. } | Phase::Starting { .. } => State::Starting,
             Phase::Ready => State::Ready,
             Phase::Stopping { .. } => State::Stopping,
             Phase::Failed { reason, .. } => State::Failed { reason },
@@ -111,13 +114,13 @@ impl Machine {
         }
     }
 
-    pub(crate) fn spawning(&mut self) {
-        self.phase = Phase::Spawning;
+    pub(crate) fn spawning(&mut self, now: Instant) {
+        self.phase = Phase::Spawning { until: now + self.limits.handshake };
     }
 
     /// False when the process is no longer wanted (it was stopped while starting).
     pub(crate) fn spawned(&mut self, now: Instant) -> bool {
-        let wanted = self.phase == Phase::Spawning;
+        let wanted = matches!(self.phase, Phase::Spawning { .. });
         if wanted {
             self.phase = Phase::Starting { until: now + self.limits.handshake };
         }
@@ -200,7 +203,7 @@ impl Machine {
     pub(crate) fn exited(&mut self, now: Instant) {
         self.phase = match self.phase {
             Phase::Stopping { then, .. } => then.into(),
-            Phase::Spawning | Phase::Starting { .. } => self.crash(now, Reason::Handshake).into(),
+            Phase::Spawning { .. } | Phase::Starting { .. } => self.crash(now, Reason::Handshake).into(),
             Phase::Ready if self.event.is_some() => {
                 self.cut_event();
                 Phase::Idle
@@ -212,6 +215,10 @@ impl Machine {
 
     pub(crate) fn tick(&mut self, now: Instant, work: bool) -> Option<Act> {
         match self.phase {
+            Phase::Spawning { until } if now >= until => {
+                self.phase = self.crash(now, Reason::SpawnFailed).into();
+                Some(Act::Forget)
+            }
             Phase::Starting { until } if now >= until => {
                 let then = self.crash(now, Reason::Handshake);
                 self.kill_now(now, then)
@@ -245,7 +252,7 @@ impl Machine {
     /// Stop for good: `shutdown` now, SIGKILL at `kill_at`.
     pub(crate) fn shutdown(&mut self, kill_at: Instant) -> Option<Act> {
         match self.phase {
-            Phase::Spawning | Phase::Starting { .. } | Phase::Ready => {
+            Phase::Spawning { .. } | Phase::Starting { .. } | Phase::Ready => {
                 self.phase = Phase::Stopping { kill_at, killed: false, then: Then::Idle };
                 Some(Act::Shutdown)
             }
@@ -260,7 +267,7 @@ impl Machine {
     /// The next time `tick` has something to do, for the supervisor's sleep.
     pub(crate) fn next_timer(&self) -> Option<Instant> {
         match self.phase {
-            Phase::Starting { until } => Some(until),
+            Phase::Spawning { until } | Phase::Starting { until } => Some(until),
             Phase::Ready => Some(self.event.as_ref().map_or(self.idle_since + self.limits.idle, |e| e.deadline)),
             Phase::Stopping { kill_at, killed: false, .. } => Some(kill_at),
             Phase::Failed { retry: Retry::At(t), .. } => Some(t),
@@ -270,7 +277,7 @@ impl Machine {
 
     /// Whether a process is wanted: starting or running, and not being stopped.
     fn alive(&self) -> bool {
-        matches!(self.phase, Phase::Spawning | Phase::Starting { .. } | Phase::Ready)
+        matches!(self.phase, Phase::Spawning { .. } | Phase::Starting { .. } | Phase::Ready)
     }
 
     fn kill_now(&mut self, now: Instant, then: Then) -> Option<Act> {
@@ -342,7 +349,7 @@ mod tests {
 
     fn started(m: &mut Machine, now: Instant) {
         assert!(m.wants_spawn(now, true), "{:?}", m.phase());
-        m.spawning();
+        m.spawning(now);
         assert!(m.spawned(now));
         m.ready(now).unwrap();
     }
@@ -414,15 +421,29 @@ mod tests {
     }
 
     #[test]
+    fn a_spawn_that_never_reports_is_given_up_at_the_handshake_deadline() {
+        let t0 = Instant::now();
+        let l = Limits::DEFAULT;
+        let mut m = Machine::new(l, false, t0);
+        m.spawning(t0);
+        assert_eq!(m.next_timer(), Some(t0 + l.handshake));
+        assert_eq!(m.tick(t0 + l.handshake - Duration::from_millis(1), true), None);
+        let late = t0 + l.handshake;
+        assert_eq!(m.tick(late, true), Some(Act::Forget));
+        assert_eq!(m.phase(), Phase::Failed { reason: Reason::SpawnFailed, retry: Retry::At(late + S) });
+        assert!(!m.spawned(late), "a late report is not wanted");
+    }
+
+    #[test]
     fn two_handshake_failures_in_a_row_switch_it_off() {
         let t0 = Instant::now();
         let mut m = Machine::new(Limits::DEFAULT, false, t0);
-        m.spawning();
+        m.spawning(t0);
         assert!(m.spawned(t0));
         assert_eq!(m.tick(t0 + Limits::DEFAULT.handshake, true), Some(Act::Kill));
         m.exited(t0 + Limits::DEFAULT.handshake);
         let t1 = retry_at(&m);
-        m.spawning();
+        m.spawning(t1);
         assert!(m.spawned(t1));
         m.exited(t1);
         assert_eq!(m.phase(), Phase::Off { reason: Reason::Handshake });
@@ -434,7 +455,7 @@ mod tests {
         let mut m = Machine::new(Limits::DEFAULT, false, t0);
         let mut now = t0;
         for _ in 0..2 {
-            m.spawning();
+            m.spawning(now);
             assert!(m.spawned(now));
             m.exited(now);
             now = retry_at(&m);
