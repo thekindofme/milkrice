@@ -570,7 +570,28 @@ impl Supervisor<'_> {
         };
         if changed {
             (self.shared.nudge)(&p.spec.id, &status);
+            if let State::Failed { reason: Reason::SpawnFailed | Reason::Handshake } | State::Off { .. } = status.state {
+                self.give_up_waiting(i, status.state);
+            }
         }
+    }
+
+    /// A plugin that can't start would keep callers of `run_now` waiting for every retry. Their
+    /// meetings stay queued and still run once it starts.
+    fn give_up_waiting(&self, i: usize, state: State) {
+        let why = match state {
+            State::Off { .. } => "the plugin is switched off",
+            _ => "the plugin didn't start",
+        };
+        self.shared.waiters.lock().retain(|w| {
+            if w.slot == i {
+                for m in &w.meetings {
+                    // A closed channel means nobody is waiting any more.
+                    let _ = w.tx.send((m.clone(), Outcome::Failed(why.into())));
+                }
+            }
+            w.slot != i
+        });
     }
 
     /// Tell whoever asked for the meeting how its event ended.

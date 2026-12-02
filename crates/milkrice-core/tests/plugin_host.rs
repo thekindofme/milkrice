@@ -220,3 +220,20 @@ fn settings_changed_just_before_a_meeting_reach_the_plugin_first() {
     drop(rig);
     base.settled();
 }
+
+#[test]
+fn callers_waiting_on_a_plugin_that_cannot_start_hear_so_before_its_retries_run_out() {
+    let _turn = serial();
+    let base = Baseline::take();
+    let rig = Rig::new(fast());
+    let id = rig.enable("crash-on-start", true);
+    let asked = Instant::now();
+    let rx = rig.host.run_now(&id, &["m-1".to_string(), "m-2".to_string()]).unwrap();
+    let got = outcomes(&rx, 2, Duration::from_secs(10));
+    assert!(got.iter().all(|(_, o)| matches!(o, Outcome::Failed(_))), "{got:?}");
+    assert!(asked.elapsed() < Limits::DEFAULT.longest_event() / 10, "answered after {:?}", asked.elapsed());
+    rig.shutdown();
+    nothing_left(&rig.pids(&id));
+    drop(rig);
+    base.settled();
+}
