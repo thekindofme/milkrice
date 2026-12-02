@@ -43,6 +43,7 @@ pub fn save_settings(app: AppHandle, state: State<AppState>, mut settings: Setti
     // Hidden meetings are managed only by hide_event / unhide_event.
     settings.hidden_events = old.hidden_events.clone();
     state.save_settings(settings.clone()).map_err(e)?;
+    crate::plugins::settings_saved(&app);
     if old.model_id != settings.model_id || old.language != settings.language {
         // Reload lazily on next recording; warm it up now in the background.
         *state.engine.lock() = None;

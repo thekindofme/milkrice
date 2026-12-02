@@ -56,11 +56,16 @@ pub fn start(app: &AppHandle) -> Result<()> {
 
 fn changed(app: &AppHandle, c: &Change) {
     let Some(p) = app.try_state::<Plugins>() else { return };
-    match p.sync(app) {
-        Ok(true) => p.host.changed(c),
-        Ok(false) => {}
-        Err(e) if p.cli.is_none() => p.missing(app, &e),
-        Err(e) => log::warn!("Obsidian export: {e:#}"),
+    if p.sync_or_tell(app) {
+        p.host.changed(c);
+    }
+}
+
+/// After the settings are saved: meetings already queued are then written with the new
+/// settings, or not at all once export is off.
+pub fn settings_saved(app: &AppHandle) {
+    if let Some(p) = app.try_state::<Plugins>() {
+        p.sync_or_tell(app);
     }
 }
 
@@ -108,6 +113,21 @@ impl Plugins {
         }
         *sent = Some(want);
         Ok(on)
+    }
+
+    /// [`Plugins::sync`], with a failure logged or told rather than returned.
+    fn sync_or_tell(&self, app: &AppHandle) -> bool {
+        match self.sync(app) {
+            Ok(on) => on,
+            Err(e) if self.cli.is_none() => {
+                self.missing(app, &e);
+                false
+            }
+            Err(e) => {
+                log::warn!("Obsidian export: {e:#}");
+                false
+            }
+        }
     }
 
     /// Told once per run: every edit would repeat it.
