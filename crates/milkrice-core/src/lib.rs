@@ -16,6 +16,7 @@ pub mod names;
 pub mod obsidian;
 pub mod paths;
 pub mod permissions;
+mod pgroup;
 pub mod plugin;
 pub mod session;
 pub mod store;

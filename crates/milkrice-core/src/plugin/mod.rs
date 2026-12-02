@@ -472,7 +472,7 @@ impl Supervisor<'_> {
         for p in &mut self.slots {
             if let Some(r) = p.run.take() {
                 log::warn!("plugin {} not reaped in time", p.spec.id.as_str());
-                proc::warn_err("kill a plugin", proc::killpg(r.pgid, libc::SIGKILL));
+                proc::warn_err("kill a plugin", crate::pgroup::killpg(r.pgid, libc::SIGKILL));
                 r.exit.store(true, Ordering::Relaxed);
                 self.retired.extend(r.threads);
             }
@@ -510,7 +510,7 @@ impl Supervisor<'_> {
     fn drive(&mut self, i: usize, now: Instant) {
         let l = self.shared.limits;
         if let Some(r) = &self.slots[i].run {
-            let gone = proc::exited(r.pgid).unwrap_or_else(|e| {
+            let gone = crate::pgroup::exited(r.pgid).unwrap_or_else(|e| {
                 log::warn!("waitid on plugin {}: {e}", r.pgid);
                 true
             });
@@ -626,7 +626,7 @@ impl Supervisor<'_> {
     fn finish(&mut self, i: usize, now: Instant) {
         let p = &mut self.slots[i];
         let Some(mut r) = p.run.take() else { return };
-        proc::warn_err("kill a plugin's group", proc::killpg(r.pgid, libc::SIGKILL));
+        proc::warn_err("kill a plugin's group", crate::pgroup::killpg(r.pgid, libc::SIGKILL));
         let how = match r.child.try_wait() {
             Ok(Some(s)) => s.to_string(),
             Ok(None) => "not reaped after SIGKILL; abandoned".to_string(),
@@ -650,13 +650,13 @@ impl Supervisor<'_> {
         let Some(r) = &mut p.run else { return };
         match a {
             Act::Kill => {
-                proc::warn_err("kill a plugin", proc::killpg(r.pgid, libc::SIGKILL));
+                proc::warn_err("kill a plugin", crate::pgroup::killpg(r.pgid, libc::SIGKILL));
                 r.killed_at.get_or_insert(now);
             }
             Act::Shutdown => {
                 let sent = r.out.try_send(Out::Line(ToPlugin::Shutdown.line())).and_then(|()| r.out.try_send(Out::End));
                 if sent.is_err() {
-                    proc::warn_err("kill a plugin", proc::killpg(r.pgid, libc::SIGKILL));
+                    proc::warn_err("kill a plugin", crate::pgroup::killpg(r.pgid, libc::SIGKILL));
                     r.killed_at.get_or_insert(now);
                 }
             }

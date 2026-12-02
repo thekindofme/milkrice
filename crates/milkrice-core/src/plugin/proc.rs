@@ -3,6 +3,7 @@
 //! no host thread waits on a plugin longer than that tick.
 use super::protocol::{parse, Bad, FromPlugin, Line, LineReader, ToPlugin, PROTOCOL};
 use super::{Limits, PluginSpec, Request, Serve};
+use crate::pgroup::{self, killpg};
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -107,16 +108,8 @@ pub(crate) struct Running {
 impl Running {
     /// For a process nobody will supervise: kill it, reap it within `reap`, stop its threads.
     pub(crate) fn abandon(mut self, reap: Duration) {
-        warn_err("kill an unwanted plugin", killpg(self.pgid, libc::SIGKILL));
+        warn_err("stop an unwanted plugin", pgroup::kill(&mut self.child, reap).map(drop));
         self.exit.store(true, Ordering::Relaxed);
-        let until = Instant::now() + reap;
-        while Instant::now() < until {
-            match self.child.try_wait() {
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                _ => return,
-            }
-        }
-        log::warn!("plugin process {} did not exit after SIGKILL", self.pgid);
     }
 }
 
@@ -133,7 +126,7 @@ pub(crate) fn start(job: Job) -> io::Result<Running> {
     }
     cmd.env("TMPDIR", job.data.join("tmp")).env("MILKRICE_PLUGIN_ID", job.spec.id.as_str()).env("MILKRICE_PLUGIN_DATA", &job.data);
     let child = cmd.spawn()?;
-    let pgid = i32::try_from(child.id()).map_err(|_| io::Error::other("pid out of range"))?;
+    let pgid = pgroup::pgid(&child)?;
     let exit = job.ctx.exit.clone();
     let (out_tx, out_rx) = crossbeam_channel::bounded(32);
     let mut run = Running { child, pgid, out: out_tx.clone(), exit: exit.clone(), threads: Vec::new(), log: log.clone(), killed_at: None, stdout_closed_at: None };
@@ -423,39 +416,6 @@ fn wait_fd(fd: RawFd, events: libc::c_short, timeout: Duration) -> io::Result<bo
     Ok(r > 0)
 }
 
-/// Signal a whole plugin process group. A group that no longer exists is not an error.
-pub(crate) fn killpg(pgid: i32, sig: libc::c_int) -> io::Result<()> {
-    // 0 and 1 would mean our own group and init's.
-    if pgid <= 1 {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    // SAFETY: plain syscall with integer arguments.
-    if unsafe { libc::killpg(pgid, sig) } < 0 {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ESRCH) {
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
-/// Whether the child has exited, without reaping it: the group is killed before the leader is
-/// reaped, so its pgid can't be reused by an unrelated process in between.
-pub(crate) fn exited(pid: i32) -> io::Result<bool> {
-    // SAFETY: an all-zero siginfo_t is valid, and waitid only writes into it.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let id = libc::id_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    // SAFETY: `info` is a valid, writable siginfo_t.
-    let r = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
-    if r < 0 {
-        let e = io::Error::last_os_error();
-        // Already reaped, so certainly gone.
-        return if e.raw_os_error() == Some(libc::ECHILD) { Ok(true) } else { Err(e) };
-    }
-    // With WNOHANG and no exited child, waitid leaves `info` as it was: zeroed.
-    Ok(info.si_signo == libc::SIGCHLD)
-}
-
 fn lower_priority(pid: i32) {
     let Ok(who) = libc::id_t::try_from(pid) else { return };
     // SAFETY: plain syscall with integer arguments.
@@ -564,11 +524,6 @@ mod tests {
         d
     }
 
-    fn group_alive(pgid: i32) -> bool {
-        // SAFETY: signal 0 only checks for existence.
-        unsafe { libc::killpg(pgid, 0) == 0 }
-    }
-
     fn sh(script: &str) -> Child {
         Command::new("/bin/sh").args(["-c", script]).process_group(0).stdin(Stdio::null()).spawn().unwrap()
     }
@@ -590,38 +545,12 @@ mod tests {
 
         sweep(&root);
         child.wait().unwrap();
-        assert!(!group_alive(pgid));
-        assert!(group_alive(other_pgid), "a different process with the recorded pid is left alone");
+        assert!(!pgroup::tests::group_alive(pgid));
+        assert!(pgroup::tests::group_alive(other_pgid), "a different process with the recorded pid is left alone");
         assert!(!data.join(RUN_PID).exists() && !wrong.join(RUN_PID).exists());
         killpg(other_pgid, libc::SIGKILL).unwrap();
         other.wait().unwrap();
         let _ = fs::remove_dir_all(root); // best effort: a temp folder
-    }
-
-    #[test]
-    fn exit_is_seen_without_reaping_so_the_group_can_still_be_killed() {
-        let mut child = sh("sleep 30 & exit 3");
-        let pgid = child.id() as i32;
-        let until = Instant::now() + Duration::from_secs(5);
-        while !exited(pgid).unwrap() {
-            assert!(Instant::now() < until, "exit not seen");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(exited(pgid).unwrap(), "still waitable: not reaped");
-        assert!(group_alive(pgid), "the background sleep keeps the group");
-        killpg(pgid, libc::SIGKILL).unwrap();
-        assert_eq!(child.try_wait().unwrap().and_then(|s| s.code()), Some(3));
-        let until = Instant::now() + Duration::from_secs(5);
-        while group_alive(pgid) {
-            assert!(Instant::now() < until, "group still alive");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn killpg_refuses_our_own_group_and_init() {
-        assert!(killpg(0, 0).is_err());
-        assert!(killpg(1, 0).is_err());
     }
 
     #[test]
