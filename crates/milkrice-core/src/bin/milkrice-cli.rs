@@ -350,6 +350,18 @@ fn main() {
             print!("{}", milkrice_core::agents_install::SKILL_MD);
             return;
         }
+        // Started by the app, not by people, so it isn't in the help.
+        "plugin" => {
+            let r = match &args[1..] {
+                [run, id] if run == "run" => milkrice_core::plugin::builtin::run(id),
+                _ => Err(anyhow!("usage: milkrice-cli plugin run <id>")),
+            };
+            if let Err(e) = r {
+                eprintln!("error: {e:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         "agents" => {
             if let Err(e) = agents_cmd(&args[1..]) {
                 eprintln!("error: {e}");

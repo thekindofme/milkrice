@@ -5,6 +5,7 @@
 //! short lock; one supervisor thread owns every timer, kill and restart; each running plugin has
 //! its own reader, writer and stderr threads that poll with a short tick. With no plugin
 //! enabled the host has no threads and opens no files.
+pub mod builtin;
 mod changed;
 mod proc;
 pub mod protocol;
