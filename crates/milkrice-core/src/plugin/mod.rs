@@ -1,0 +1,632 @@
+//! The plugin host: runs each plugin as its own process, tells it which meetings changed, and
+//! answers its requests. See `docs/plugins/DESIGN.md`.
+//!
+//! No Milkrice thread ever waits on a plugin. [`Host::changed`] only updates a map under a
+//! short lock; one supervisor thread owns every timer, kill and restart; each running plugin has
+//! its own reader, writer and stderr threads that poll with a short tick. With no plugin
+//! enabled the host has no threads and opens no files.
+mod changed;
+mod proc;
+pub mod protocol;
+mod supervise;
+
+use crate::store::Change;
+use anyhow::{bail, Result};
+use crossbeam_channel::{select, Receiver, Sender};
+use parking_lot::Mutex;
+use proc::{Ctx, Job, Note, Out, Running, Tagged};
+use protocol::{StatusKind, ToPlugin, With};
+use serde_json::Value;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use supervise::{Act, Machine};
+
+/// A plugin's id: `[a-z0-9-]{1,40}`. It names the plugin's data and log files.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginId(String);
+
+impl PluginId {
+    pub fn new(id: &str) -> Result<Self> {
+        let ok = (1..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok {
+            bail!("plugin id {id:?} must be 1 to 40 of a-z, 0-9 and -");
+        }
+        Ok(Self(id.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How to start a plugin.
+#[derive(Debug, Clone)]
+pub struct PluginSpec {
+    pub id: PluginId,
+    /// An absolute path: the host never searches `PATH`.
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// Ours. The breaker never switches a built-in off for good.
+    pub builtin: bool,
+}
+
+/// A plugin request the app answers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    MeetingGet { meeting_id: String, with: Vec<With> },
+    FileWritten { meeting_id: String, path: PathBuf },
+}
+
+/// Answers plugin requests. It runs on the asking plugin's own reader thread, so it may block
+/// (on the database's busy timeout, say) without holding up anything else.
+pub type Serve = dyn Fn(&PluginId, Request) -> Result<Value> + Send + Sync;
+
+/// Every limit the host enforces. The app uses [`Limits::DEFAULT`]; tests shrink copies.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// From spawn to `ready`.
+    pub handshake: Duration,
+    /// From `meeting.changed` to `done`.
+    pub event: Duration,
+    /// Attempts at one event before it is reported as failed.
+    pub event_tries: u32,
+    /// Pending input the plugin hasn't read for this long means it is stuck.
+    pub stuck: Duration,
+    /// From `shutdown` to SIGKILL.
+    pub grace: Duration,
+    /// Waiting for a killed process to be reapable.
+    pub reap: Duration,
+    /// An on-event plugin with nothing to do is stopped after this.
+    pub idle: Duration,
+    /// Quiet time after an edit before a plugin hears of it.
+    pub debounce: Duration,
+    pub backoff: [Duration; 4],
+    pub crash_window: Duration,
+    pub crash_max: usize,
+    pub handshake_max: usize,
+    pub bad_window: Duration,
+    pub bad_max: usize,
+    pub line_max: usize,
+    /// Per log file; one rotated file is kept beside it.
+    pub log_max: u64,
+    /// How often a waiting thread looks up to see whether it should stop.
+    pub tick: Duration,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits {
+        handshake: Duration::from_secs(3),
+        event: Duration::from_secs(60),
+        event_tries: 3,
+        stuck: Duration::from_secs(5),
+        grace: Duration::from_secs(2),
+        reap: Duration::from_secs(1),
+        idle: Duration::from_secs(30),
+        debounce: Duration::from_millis(1500),
+        backoff: [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(60)],
+        crash_window: Duration::from_secs(600),
+        crash_max: 5,
+        handshake_max: 2,
+        bad_window: Duration::from_secs(60),
+        bad_max: 10,
+        // JSON escaping can double a 64 KB note section.
+        line_max: 256 * 1024,
+        log_max: 1024 * 1024,
+        tick: Duration::from_millis(250),
+    };
+}
+
+/// Why a plugin stopped working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    SpawnFailed,
+    Handshake,
+    Crashed,
+    BadMessages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Enabled, with no process: it starts on its next event.
+    Idle,
+    Starting,
+    Ready,
+    Stopping,
+    /// Waiting to restart.
+    Failed { reason: Reason },
+    /// Switched off until it is enabled again.
+    Off { reason: Reason },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Report {
+    /// The plugin's own `status` message.
+    Plugin { kind: StatusKind, meeting_id: Option<String> },
+    /// The plugin never finished this meeting, after every attempt.
+    EventFailed { meeting_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub state: State,
+    pub last: Option<Report>,
+    /// Bad messages in the current window.
+    pub bad_messages: usize,
+}
+
+pub struct HostConfig {
+    /// The data folder: plugins get `plugin-data/<id>/`, and the host writes `plugin-logs/<id>.log`.
+    pub root: PathBuf,
+    pub limits: Limits,
+    pub serve: Box<Serve>,
+}
+
+/// What the app and the supervisor share. Every lock here is held only to read or update
+/// memory, never across I/O, so [`Host::changed`] can't wait behind a plugin.
+struct Shared {
+    limits: Limits,
+    root: PathBuf,
+    serve: Arc<Serve>,
+    active: AtomicBool,
+    boards: Mutex<Vec<Board>>,
+    wake: (Sender<()>, Receiver<()>),
+    cmds: (Sender<Cmd>, Receiver<Cmd>),
+    notes: (Sender<Tagged>, Receiver<Tagged>),
+}
+
+struct Board {
+    map: changed::ChangedMap,
+    /// Shared, so that nothing large is copied or serialized under the boards lock.
+    settings: Arc<Value>,
+    /// Settings not yet sent to the running process. Newest wins, so typing never queues.
+    unsent: proc::Unsent,
+    status: Status,
+    id: PluginId,
+    new_change: bool,
+}
+
+enum Cmd {
+    Enable(Arc<PluginSpec>),
+    Shutdown(Instant),
+}
+
+enum Sup {
+    NotStarted,
+    Running(JoinHandle<()>),
+    Closed,
+}
+
+pub struct Host {
+    shared: Arc<Shared>,
+    sup: Mutex<Sup>,
+}
+
+impl Host {
+    /// Kills plugin processes a crashed earlier run left behind, then waits for [`Host::enable`].
+    pub fn new(cfg: HostConfig) -> Self {
+        proc::sweep(&cfg.root.join("plugin-data"));
+        let shared = Shared {
+            limits: cfg.limits,
+            root: cfg.root,
+            serve: Arc::from(cfg.serve),
+            active: AtomicBool::new(false),
+            boards: Mutex::new(Vec::new()),
+            wake: crossbeam_channel::bounded(1),
+            cmds: crossbeam_channel::unbounded(),
+            // Bounded, so a chatty plugin's reader blocks (and the plugin with it) instead of
+            // growing the host's memory.
+            notes: crossbeam_channel::bounded(64),
+        };
+        Self { shared: Arc::new(shared), sup: Mutex::new(Sup::NotStarted) }
+    }
+
+    /// Add a plugin. It starts on its first event.
+    pub fn enable(&self, spec: PluginSpec, settings: Value) -> Result<()> {
+        let mut sup = self.sup.lock();
+        if matches!(*sup, Sup::Closed) {
+            bail!("the plugin host has shut down");
+        }
+        let mut boards = self.shared.boards.lock();
+        if boards.iter().any(|b| b.id == spec.id) {
+            bail!("plugin {} is already enabled", spec.id.as_str());
+        }
+        let status = Status { state: State::Idle, last: None, bad_messages: 0 };
+        let id = spec.id.clone();
+        boards.push(Board { map: Default::default(), settings: Arc::new(settings), unsent: Default::default(), status, id, new_change: false });
+        // Sent under the boards lock, so the supervisor's slots stay in the boards' order.
+        self.shared.cmds.0.send(Cmd::Enable(Arc::new(spec)))?;
+        drop(boards);
+        if matches!(*sup, Sup::NotStarted) {
+            let shared = self.shared.clone();
+            *sup = Sup::Running(std::thread::Builder::new().name("plugin supervisor".into()).spawn(move || supervise(&shared))?);
+        }
+        self.shared.active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// From the Store's change hook. Never blocks on a plugin, and with no plugin enabled does
+    /// nothing at all.
+    pub fn changed(&self, c: &Change) {
+        if !self.shared.active.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        for b in self.shared.boards.lock().iter_mut() {
+            b.map.push(c, now, self.shared.limits.debounce);
+            b.new_change = true;
+        }
+        // Full means a wake-up is already pending.
+        let _ = self.shared.wake.0.try_send(());
+    }
+
+    /// Newest wins: a burst of changes reaches the plugin as its last value, without a restart.
+    pub fn set_settings(&self, id: &PluginId, settings: Value) -> Result<()> {
+        let new = Arc::new(settings);
+        let mut boards = self.shared.boards.lock();
+        let Some(b) = boards.iter_mut().find(|b| &b.id == id) else { bail!("plugin {} is not enabled", id.as_str()) };
+        let replaced = (b.unsent.lock().replace(new.clone()), std::mem::replace(&mut b.settings, new));
+        drop(boards);
+        drop(replaced);
+        Ok(())
+    }
+
+    pub fn status(&self, id: &PluginId) -> Option<Status> {
+        self.shared.boards.lock().iter().find(|b| &b.id == id).map(|b| b.status.clone())
+    }
+
+    /// Ask every plugin to stop, SIGKILL every group at `deadline` or after the grace period,
+    /// whichever is first, and wait for the reaping. Plugins add at most the grace plus the reap
+    /// time to quitting.
+    pub fn shutdown(&self, deadline: Instant) {
+        self.shared.active.store(false, Ordering::Release);
+        let h = match std::mem::replace(&mut *self.sup.lock(), Sup::Closed) {
+            Sup::Running(h) => h,
+            _ => return,
+        };
+        if self.shared.cmds.0.send(Cmd::Shutdown(deadline)).is_err() {
+            log::warn!("plugin supervisor already gone");
+        }
+        let l = self.shared.limits;
+        let until = deadline.min(Instant::now() + l.grace) + l.reap + l.tick * 2;
+        if !join_by(vec![h], until).is_empty() {
+            log::warn!("plugin supervisor did not stop in time");
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.shutdown(Instant::now() + self.shared.limits.grace);
+    }
+}
+
+/// Join the threads that finish by `until`; returns the ones that didn't, now detached.
+fn join_by(mut threads: Vec<JoinHandle<()>>, until: Instant) -> Vec<JoinHandle<()>> {
+    loop {
+        let (done, rest): (Vec<_>, Vec<_>) = threads.into_iter().partition(|h| h.is_finished());
+        for h in done {
+            if h.join().is_err() {
+                log::error!("a plugin host thread panicked");
+            }
+        }
+        threads = rest;
+        if threads.is_empty() || Instant::now() >= until {
+            return threads;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The supervisor's view of one plugin, in the same order as the boards.
+struct Slot {
+    spec: Arc<PluginSpec>,
+    machine: Machine,
+    run: Option<Running>,
+    spawning: bool,
+    gen: u64,
+}
+
+struct Supervisor<'a> {
+    shared: &'a Shared,
+    slots: Vec<Slot>,
+    /// Threads of stopped processes, joined once they notice.
+    retired: Vec<JoinHandle<()>>,
+    closing: Option<Instant>,
+}
+
+fn supervise(shared: &Shared) {
+    let mut s = Supervisor { shared, slots: Vec::new(), retired: Vec::new(), closing: None };
+    loop {
+        let now = Instant::now();
+        for i in 0..s.slots.len() {
+            s.drive(i, now);
+        }
+        s.retired = join_by(std::mem::take(&mut s.retired), now);
+        if let Some(until) = s.closing {
+            let idle = s.slots.iter().all(|p| p.run.is_none() && !p.spawning);
+            if (idle && s.retired.is_empty()) || now >= until {
+                break;
+            }
+        }
+        let wait = s.next_wake(now).saturating_duration_since(now);
+        let (notes, cmds, wake) = (&shared.notes.1, &shared.cmds.1, &shared.wake.1);
+        select! {
+            recv(notes) -> n => if let Ok(n) = n { s.note(n) },
+            recv(cmds) -> c => match c {
+                Ok(Cmd::Enable(spec)) => s.enable(spec),
+                Ok(Cmd::Shutdown(deadline)) => s.shutdown(deadline),
+                Err(_) => s.shutdown(Instant::now()),
+            },
+            recv(wake) -> _ => {},
+            default(wait) => {},
+        }
+    }
+    s.abandon();
+}
+
+impl Supervisor<'_> {
+    fn enable(&mut self, spec: Arc<PluginSpec>) {
+        let machine = Machine::new(self.shared.limits, spec.builtin, Instant::now());
+        self.slots.push(Slot { spec, machine, run: None, spawning: false, gen: 0 });
+    }
+
+    fn shutdown(&mut self, deadline: Instant) {
+        let l = self.shared.limits;
+        let now = Instant::now();
+        let kill_at = deadline.min(now + l.grace);
+        self.closing = Some(kill_at + l.reap);
+        for i in 0..self.slots.len() {
+            if let Some(a) = self.slots[i].machine.shutdown(kill_at) {
+                self.act(i, a, now);
+            }
+        }
+    }
+
+    /// Past the closing deadline: SIGKILL whatever is left and stop waiting for it.
+    fn abandon(&mut self) {
+        for p in &mut self.slots {
+            if let Some(r) = p.run.take() {
+                log::warn!("plugin {} not reaped in time", p.spec.id.as_str());
+                proc::warn_err("kill a plugin", proc::killpg(r.pgid, libc::SIGKILL));
+                r.exit.store(true, Ordering::Relaxed);
+                self.retired.extend(r.threads);
+            }
+        }
+        let until = Instant::now() + self.shared.limits.tick * 2;
+        if !join_by(std::mem::take(&mut self.retired), until).is_empty() {
+            log::warn!("plugin threads still running after shutdown");
+        }
+    }
+
+    fn next_wake(&self, now: Instant) -> Instant {
+        let tick = now + self.shared.limits.tick;
+        let mut next = now + Duration::from_secs(3600);
+        if self.closing.is_some() || !self.retired.is_empty() {
+            next = tick;
+        }
+        for p in &self.slots {
+            if p.run.is_some() || p.spawning {
+                next = next.min(tick);
+            }
+            // A timer already past has been handled by `drive`; waking for it would spin.
+            if let Some(t) = p.machine.next_timer().filter(|&t| t > now) {
+                next = next.min(t);
+            }
+        }
+        // One board per lock, so a publish waits for at most one map's scan.
+        for i in 0..self.slots.len() {
+            if let Some(t) = self.shared.boards.lock()[i].map.next_due().filter(|&t| t > now) {
+                next = next.min(t);
+            }
+        }
+        next
+    }
+
+    fn drive(&mut self, i: usize, now: Instant) {
+        let l = self.shared.limits;
+        if let Some(r) = &self.slots[i].run {
+            let gone = proc::exited(r.pgid).unwrap_or_else(|e| {
+                log::warn!("waitid on plugin {}: {e}", r.pgid);
+                true
+            });
+            if gone || r.killed_at.is_some_and(|t| now >= t + l.reap) {
+                self.finish(i, now);
+            } else if r.stdout_closed_at.is_some_and(|t| now >= t + l.tick) {
+                // Still running a tick after its stdout closed, so not on its way out: it can
+                // never answer again.
+                if let Some(a) = self.slots[i].machine.lost_stdout(now) {
+                    self.act(i, a, now);
+                }
+            }
+        }
+        let closing = self.closing.is_some();
+        let p = &mut self.slots[i];
+        let (act, hello, event, unsent) = {
+            let mut boards = self.shared.boards.lock();
+            let b = &mut boards[i];
+            if std::mem::take(&mut b.new_change) {
+                p.machine.changed(now);
+            }
+            let work = p.machine.has_retry() || b.map.next_due().is_some_and(|t| t <= now);
+            let act = p.machine.tick(now, work);
+            let spawn = !closing && p.run.is_none() && !p.spawning && p.machine.wants_spawn(now, work);
+            let hello = spawn.then(|| {
+                *b.unsent.lock() = None;
+                b.settings.clone()
+            });
+            let event = if closing { None } else { p.machine.next_event(now, || b.map.pop_due(now)) };
+            (act, hello, event, b.unsent.clone())
+        };
+        if let Some(a) = act {
+            self.act(i, a, now);
+        }
+        if let Some(hello) = hello {
+            self.spawn(i, hello, unsent, now);
+        }
+        if let Some((id, meeting_id)) = event {
+            self.send(i, &ToPlugin::MeetingChanged { id, meeting_id, previous_path: None }, now);
+        }
+        let status = self.slots[i].machine.status();
+        self.shared.boards.lock()[i].status = status;
+    }
+
+    fn spawn(&mut self, i: usize, settings: Arc<Value>, unsent: proc::Unsent, now: Instant) {
+        let sh = self.shared;
+        let p = &mut self.slots[i];
+        p.gen += 1;
+        let data = sh.root.join("plugin-data").join(p.spec.id.as_str());
+        let log = sh.root.join("plugin-logs").join(format!("{}.log", p.spec.id.as_str()));
+        let ctx = Ctx { tx: sh.notes.0.clone(), slot: i, gen: p.gen, exit: Arc::new(AtomicBool::new(false)), tick: sh.limits.tick };
+        let job = Job { spec: p.spec.clone(), data, log, settings, unsent, serve: sh.serve.clone(), limits: sh.limits, ctx };
+        let (wait, reap) = (sh.limits.handshake, sh.limits.reap);
+        // Off the supervisor: exec and the first disk access can be slow.
+        let started = std::thread::Builder::new().name(format!("plugin {} spawn", p.spec.id.as_str())).spawn(move || {
+            let ctx = job.ctx.clone();
+            let note = Tagged { slot: ctx.slot, gen: ctx.gen, note: Note::Spawned(proc::start(job)) };
+            if let Err(e) = ctx.tx.send_timeout(note, wait) {
+                if let Note::Spawned(Ok(run)) = e.into_inner().note {
+                    run.abandon(reap);
+                }
+            }
+        });
+        match started {
+            Ok(h) => {
+                self.retired.push(h);
+                p.spawning = true;
+                p.machine.spawning();
+            }
+            Err(e) => {
+                log::warn!("plugin {}: could not start a thread: {e}", p.spec.id.as_str());
+                p.machine.spawning();
+                p.machine.spawn_failed(now);
+            }
+        }
+    }
+
+    /// The process is gone: kill what is left of its group, then reap it.
+    fn finish(&mut self, i: usize, now: Instant) {
+        let p = &mut self.slots[i];
+        let Some(mut r) = p.run.take() else { return };
+        proc::warn_err("kill a plugin's group", proc::killpg(r.pgid, libc::SIGKILL));
+        let how = match r.child.try_wait() {
+            Ok(Some(s)) => s.to_string(),
+            Ok(None) => "not reaped after SIGKILL; abandoned".to_string(),
+            Err(e) => format!("not reaped: {e}"),
+        };
+        r.log.lock().note(&format!("process ended: {how}"));
+        r.exit.store(true, Ordering::Relaxed);
+        self.retired.extend(r.threads);
+        proc::clear_run_pid(&self.shared.root.join("plugin-data").join(p.spec.id.as_str()));
+        p.machine.exited(now);
+    }
+
+    fn act(&mut self, i: usize, a: Act, now: Instant) {
+        let Some(r) = &mut self.slots[i].run else { return };
+        match a {
+            Act::Kill => {
+                proc::warn_err("kill a plugin", proc::killpg(r.pgid, libc::SIGKILL));
+                r.killed_at.get_or_insert(now);
+            }
+            Act::Shutdown => {
+                let sent = r.out.try_send(Out::Line(ToPlugin::Shutdown.line())).and_then(|()| r.out.try_send(Out::End));
+                if sent.is_err() {
+                    proc::warn_err("kill a plugin", proc::killpg(r.pgid, libc::SIGKILL));
+                    r.killed_at.get_or_insert(now);
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, i: usize, m: &ToPlugin, now: Instant) {
+        let Some(r) = &self.slots[i].run else { return };
+        // A full queue means the plugin hasn't been reading.
+        if r.out.try_send(Out::Line(m.line())).is_err() {
+            if let Some(a) = self.slots[i].machine.stuck(now) {
+                self.act(i, a, now);
+            }
+        }
+    }
+
+    fn note(&mut self, t: Tagged) {
+        let now = Instant::now();
+        let current = self.slots.get(t.slot).is_some_and(|p| p.gen == t.gen);
+        if !current {
+            if let Note::Spawned(Ok(run)) = t.note {
+                run.abandon(self.shared.limits.reap);
+            }
+            return;
+        }
+        let i = t.slot;
+        let p = &mut self.slots[i];
+        let act = match t.note {
+            Note::Spawned(Ok(run)) => {
+                p.spawning = false;
+                p.run = Some(run);
+                if p.machine.spawned(now) {
+                    None
+                } else {
+                    Some(Act::Kill)
+                }
+            }
+            Note::Spawned(Err(e)) => {
+                p.spawning = false;
+                log::warn!("plugin {} could not start: {e}", p.spec.id.as_str());
+                p.machine.spawn_failed(now);
+                None
+            }
+            Note::Msg(m) => {
+                let r = match m {
+                    protocol::FromPlugin::Ready => p.machine.ready(now),
+                    protocol::FromPlugin::Done { id } => p.machine.done(id, now),
+                    protocol::FromPlugin::Status { kind, meeting_id } => {
+                        p.machine.report(kind, meeting_id);
+                        Ok(())
+                    }
+                    // Requests and logs are handled on the reader thread.
+                    _ => Ok(()),
+                };
+                match r {
+                    Ok(()) => None,
+                    Err(bad) => {
+                        if let Some(run) = &p.run {
+                            run.log.lock().note(&format!("bad message: {bad}"));
+                        }
+                        p.machine.bad(now)
+                    }
+                }
+            }
+            Note::Bad => p.machine.bad(now),
+            // A process that is exiting closes stdout first; `drive` tells the two apart.
+            Note::StdoutClosed => {
+                if let Some(r) = &mut p.run {
+                    r.stdout_closed_at.get_or_insert(now);
+                }
+                None
+            }
+            Note::Stuck => p.machine.stuck(now),
+        };
+        if let Some(a) = act {
+            self.act(i, a, now);
+        }
+        self.drive(i, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_ids_are_short_lowercase_names() {
+        for ok in ["obsidian", "talk-coach", "a", &"x".repeat(40)] {
+            assert!(PluginId::new(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "Obsidian", "../x", "a b", "a.b", &"x".repeat(41)] {
+            assert!(PluginId::new(bad).is_err(), "{bad}");
+        }
+    }
+}

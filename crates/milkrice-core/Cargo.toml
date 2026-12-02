@@ -30,6 +30,7 @@ cpal = "0.16"
 rubato = "0.16"
 aec3 = "0.4"
 rtrb = "0.3"
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Metal acceleration for Whisper. Kept macOS-only so the crate also builds (and its tests run) on Linux.
