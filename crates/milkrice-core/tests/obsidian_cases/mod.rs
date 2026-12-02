@@ -166,7 +166,7 @@ pub fn cases() -> Vec<Case> {
     m.enhanced_by = "claude:haiku".into();
     m.enhanced_edited = true;
     m.stt_model = "parakeet-v2".into();
-    m.meeting_url = Some("https://meet.example.com/abc-defg-hij?pwd=\"x\"".into());
+    m.meeting_url = Some("https://meet.google.com/abc-defg-hij?pwd=\"x\"".into());
     out.push(plain("optional-present", m, talk()));
 
     let mut m = base("m-absent", "Beta launch sync");

@@ -8,7 +8,7 @@ attendees: ["[[Priya Shah]]", "[[Daniel Brooks]]"]
 tags: [meeting, milkrice]
 summary_by: "claude:haiku"
 transcript_model: "parakeet-v2"
-call_link: "https://meet.example.com/abc-defg-hij?pwd=\"x\""
+call_link: "https://meet.google.com/abc-defg-hij?pwd=\"x\""
 milkrice_id: m-present
 ---
 <!-- milkrice:start — Milkrice updates this block; write your own notes outside it -->
