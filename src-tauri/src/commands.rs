@@ -43,6 +43,7 @@ pub fn save_settings(app: AppHandle, state: State<AppState>, mut settings: Setti
     // Hidden meetings are managed only by hide_event / unhide_event.
     settings.hidden_events = old.hidden_events.clone();
     state.save_settings(settings.clone()).map_err(e)?;
+    crate::plugins::settings_saved(&app);
     if old.model_id != settings.model_id || old.language != settings.language {
         // Reload lazily on next recording; warm it up now in the background.
         *state.engine.lock() = None;
@@ -136,7 +137,7 @@ pub fn open_permission_settings(kind: String) -> R<()> {
 /// Screen & System Audio Recording only takes effect after a relaunch.
 #[tauri::command]
 pub fn restart_app(app: AppHandle) {
-    recorder::stop_and_wait(&app, std::time::Duration::from_secs(20));
+    crate::plugins::stop_all_and_wait(&app, std::time::Duration::from_secs(20));
     app.restart();
 }
 
@@ -535,12 +536,11 @@ pub fn list_folders(state: State<AppState>) -> R<Vec<Folder>> {
 
 /// Create a folder (or reuse one with the same name); optionally put a note in it.
 #[tauri::command]
-pub fn create_folder(app: AppHandle, state: State<AppState>, name: String, meeting_id: Option<String>) -> R<Folder> {
+pub fn create_folder(state: State<AppState>, name: String, meeting_id: Option<String>) -> R<Folder> {
     let f = state.store.create_folder(&name).map_err(e)?;
     recorder::folders_changed();
     if let Some(id) = meeting_id {
         state.store.set_meeting_folder(&id, &f.id, true).map_err(e)?;
-        crate::export::schedule(&app, &id);
     }
     Ok(f)
 }
@@ -565,7 +565,7 @@ pub fn delete_folder(state: State<AppState>, id: String) -> R<()> {
 }
 
 #[tauri::command]
-pub fn set_meeting_folder(app: AppHandle, state: State<AppState>, meeting_id: String, folder_id: String, on: bool) -> R<()> {
+pub fn set_meeting_folder(state: State<AppState>, meeting_id: String, folder_id: String, on: bool) -> R<()> {
     state.store.set_meeting_folder(&meeting_id, &folder_id, on).map_err(e)?;
     recorder::folders_changed();
     if !on {
@@ -577,7 +577,6 @@ pub fn set_meeting_folder(app: AppHandle, state: State<AppState>, meeting_id: St
             }
         }
     }
-    crate::export::schedule(&app, &meeting_id);
     Ok(())
 }
 
@@ -600,19 +599,18 @@ pub fn create_meeting(state: State<AppState>, title: Option<String>) -> R<Meetin
 }
 
 #[tauri::command]
-pub fn update_meeting(app: AppHandle, state: State<AppState>, id: String, field: String, value: String) -> R<()> {
+pub fn update_meeting(state: State<AppState>, id: String, field: String, value: String) -> R<()> {
     state.store.set_field(&id, &field, &value).map_err(e)?;
     if field == "enhanced" {
         // Mark the AI notes as edited by the user (export/agents label them; Regenerate asks first).
         state.store.set_field(&id, "enhanced_edited", "1").map_err(e)?;
     }
-    crate::export::schedule(&app, &id);
     Ok(())
 }
 
 #[tauri::command]
 pub fn update_segment(state: State<AppState>, id: i64, text: String) -> R<()> {
-    state.store.update_segment_text(id, &text).map_err(e)
+    state.store.update_segment_text(id, &text).map(drop).map_err(e)
 }
 
 #[tauri::command]
@@ -703,8 +701,7 @@ pub fn audio_storage() -> Value {
 
 /// Rename a speaker; naming two speakers the same merges them.
 #[tauri::command]
-pub fn rename_speaker(app: AppHandle, state: State<AppState>, id: String, key: String, name: String) -> R<()> {
-    crate::export::schedule(&app, &id);
+pub fn rename_speaker(state: State<AppState>, id: String, key: String, name: String) -> R<()> {
     let mut m = state.store.get_meeting(&id).map_err(e)?.ok_or("not found")?;
     let name = name.trim().to_string();
     // Naming (or confirming) a speaker by hand clears the AI's guess.
@@ -805,14 +802,13 @@ pub async fn identify_speakers(app: AppHandle, id: String) -> R<()> {
             let unnamed = segs.iter().any(|s| s.source == milkrice_core::AudioSource::System && !m.speakers.contains_key(&s.speaker));
             if !unnamed {
                 let _ = app.emit("meeting-updated", json!({"id": id}));
-                crate::export::schedule(&app, &id);
                 return Ok(());
             }
         }
         let (p, model) = recorder::provider(&state)?;
         let (sys, prompt) = llm::speaker_names_prompt(&recorder::with_user_name(&state, m.clone()), &segs)
             .ok_or_else(|| anyhow::anyhow!("No other speakers in this meeting."))?;
-        let map = llm::parse_speaker_map(&llm::complete(p, &model, &sys, &prompt)?);
+        let map = llm::parse_speaker_map(&llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT)?);
         // Only fill in names the user hasn't set: a confirmed name always wins.
         let mut added = 0;
         for (k, v) in map {
@@ -829,7 +825,6 @@ pub async fn identify_speakers(app: AppHandle, id: String) -> R<()> {
         state.store.set_field(&id, "speakers", &serde_json::to_string(&m.speakers)?)?;
         state.store.set_field(&id, "speakers_guessed", &serde_json::to_string(&m.speakers_guessed)?)?;
         let _ = app.emit("meeting-updated", json!({"id": id}));
-        crate::export::schedule(&app, &id);
         Ok(())
     })
     .await
@@ -854,7 +849,7 @@ pub async fn ask(app: AppHandle, id: String, question: String) -> R<String> {
         let (p, model) = recorder::provider(&state)?;
         let (sys, prompt) = llm::ask_prompt(&m, &segs, &history, &question);
         state.store.add_chat(&id, "user", &question)?;
-        let answer = llm::complete(p, &model, &sys, &prompt)?;
+        let answer = llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT)?;
         state.store.add_chat(&id, "assistant", &answer)?;
         Ok(answer)
     })
@@ -891,7 +886,7 @@ pub async fn ask_all(app: AppHandle, question: String) -> R<String> {
         anyhow::ensure!(!data.is_empty(), "No meetings yet.");
         let (p, model) = recorder::provider(&state)?;
         let (sys, prompt) = llm::ask_all_prompt(&data, &question);
-        llm::complete(p, &model, &sys, &prompt)
+        llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT)
     })
     .await
 }
@@ -946,30 +941,13 @@ pub fn obsidian_vaults() -> Value {
 /// Write every past meeting into the chosen vault/folder. Returns how many notes were written.
 #[tauri::command]
 pub async fn obsidian_export_all(app: AppHandle) -> R<usize> {
-    blocking(move || {
-        let state = app.state::<AppState>();
-        anyhow::ensure!(state.settings().obsidian.is_some(), "Choose an Obsidian vault or folder first.");
-        let mut n = 0;
-        for m in state.store.list_meetings(None, 100_000)? {
-            if crate::export::export_now(&app, &m.id)?.is_some() {
-                n += 1;
-            }
-        }
-        log::info!("exported {n} meetings to Obsidian");
-        Ok(n)
-    })
-    .await
+    blocking(move || crate::plugins::export_all(&app)).await
 }
 
 /// Open a meeting's note in Obsidian (falls back to the default Markdown app).
 #[tauri::command]
 pub async fn open_in_obsidian(app: AppHandle, id: String) -> R<()> {
-    let path = {
-        let a = app.clone();
-        let id2 = id.clone();
-        blocking(move || crate::export::export_now(&a, &id2)).await?
-    }
-    .ok_or("Turn on Obsidian export in Settings first.")?;
+    let path = blocking(move || crate::plugins::write_note(&app, &id)).await?;
     let url = format!(
         "obsidian://open?path={}",
         path.to_string_lossy().bytes().map(|b| match b {
@@ -982,6 +960,12 @@ pub async fn open_in_obsidian(app: AppHandle, id: String) -> R<()> {
         let _ = std::process::Command::new("/usr/bin/open").arg(&path).status();
     }
     Ok(())
+}
+
+/// A plugin's last problem, after a `plugin-status` event.
+#[tauri::command]
+pub fn plugin_status(app: AppHandle, id: String) -> R<Value> {
+    crate::plugins::status(&app, &id).map_err(e)
 }
 
 // ------------------------------------------------------------------ export

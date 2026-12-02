@@ -7,6 +7,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
+
+mod change;
+pub use change::Change;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Meeting {
@@ -94,6 +98,7 @@ pub struct Store {
     conn: Mutex<Connection>,
     /// Optional columns present in this database (a read-only handle can't migrate an older one).
     cols: [bool; 5],
+    hook: OnceLock<change::Hook>,
 }
 
 /// Optional columns added after the first release, in `cols` order.
@@ -225,7 +230,7 @@ impl Store {
         if !has_color {
             conn.execute_batch("ALTER TABLE folders ADD COLUMN color TEXT NOT NULL DEFAULT ''")?;
         }
-        Ok(Self { conn: Mutex::new(conn), cols: [true; 5] })
+        Ok(Self { conn: Mutex::new(conn), cols: [true; 5], hook: OnceLock::new() })
     }
 
     fn has_col(conn: &Connection, col: &str) -> bool {
@@ -239,7 +244,7 @@ impl Store {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let cols = OPT_COLS.map(|c| Self::has_col(&conn, c));
-        Ok(Self { conn: Mutex::new(conn), cols })
+        Ok(Self { conn: Mutex::new(conn), cols, hook: OnceLock::new() })
     }
 
     pub fn open_default() -> Result<Self> {
@@ -247,8 +252,7 @@ impl Store {
     }
 
     pub fn create_meeting(&self, m: &Meeting) -> Result<()> {
-        let c = self.conn.lock();
-        c.execute(
+        self.conn.lock().execute(
             "INSERT INTO meetings (id,title,created_at,started_at,ended_at,duration_ms,event_id,attendees,notes,enhanced,template,status,speakers,meeting_url)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
@@ -268,6 +272,7 @@ impl Store {
                 m.meeting_url,
             ],
         )?;
+        self.changed(Change::Content, &m.id);
         Ok(())
     }
 
@@ -351,26 +356,29 @@ impl Store {
         const ALLOWED: &[&str] =
             &["title", "notes", "enhanced", "template", "status", "speakers", "attendees", "meeting_url", "enhanced_by", "stt_model", "export_path", "enhanced_edited", "speakers_guessed"];
         anyhow::ensure!(ALLOWED.contains(&field), "field {field} is not editable");
-        let c = self.conn.lock();
-        c.execute(&format!("UPDATE meetings SET {field}=?1 WHERE id=?2"), params![value, id])?;
+        self.conn.lock().execute(&format!("UPDATE meetings SET {field}=?1 WHERE id=?2"), params![value, id])?;
+        // The exporter records the file it wrote here; a change would make it export again.
+        if field != "export_path" {
+            self.changed(Change::Content, id);
+        }
         Ok(())
     }
 
     pub fn mark_started(&self, id: &str) -> Result<()> {
-        let c = self.conn.lock();
-        c.execute(
+        self.conn.lock().execute(
             "UPDATE meetings SET started_at=COALESCE(started_at, ?1), status='recording' WHERE id=?2",
             params![Utc::now().to_rfc3339(), id],
         )?;
+        self.changed(Change::Started, id);
         Ok(())
     }
 
     pub fn mark_stopped(&self, id: &str, duration_ms: u64) -> Result<()> {
-        let c = self.conn.lock();
-        c.execute(
+        self.conn.lock().execute(
             "UPDATE meetings SET ended_at=?1, status='done', duration_ms=?2 WHERE id=?3",
             params![Utc::now().to_rfc3339(), duration_ms as i64, id],
         )?;
+        self.changed(Change::Stopped, id);
         Ok(())
     }
 
@@ -464,9 +472,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn update_segment_text(&self, id: i64, text: &str) -> Result<()> {
-        self.conn.lock().execute("UPDATE segments SET text=?1 WHERE id=?2", params![text, id])?;
-        Ok(())
+    /// Returns the segment's meeting id.
+    pub fn update_segment_text(&self, id: i64, text: &str) -> Result<String> {
+        let meeting_id: String = self
+            .conn
+            .lock()
+            .query_row("UPDATE segments SET text=?1 WHERE id=?2 RETURNING meeting_id", params![text, id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("no transcript segment {id}"))?;
+        self.changed(Change::Content, &meeting_id);
+        Ok(meeting_id)
     }
 
     /// Move every segment of one speaker key to another (merging speakers).
@@ -475,6 +490,7 @@ impl Store {
             "UPDATE segments SET speaker=?1 WHERE meeting_id=?2 AND speaker=?3",
             params![to, meeting_id, from],
         )?;
+        self.changed(Change::Content, meeting_id);
         Ok(())
     }
 
@@ -728,6 +744,20 @@ mod tests {
         assert!(s.folders_of("m1").unwrap().is_empty());
         assert!(s.get_meeting("m1").unwrap().is_some(), "deleting a folder keeps its notes");
         assert!(s.series_folders("acme kickoff").unwrap().is_empty());
+    }
+
+    #[test]
+    fn segment_edit_names_its_meeting() {
+        let dir = std::env::temp_dir().join(format!("milkrice-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("t.sqlite")).unwrap();
+        let m = Meeting { id: "m-edit".into(), title: "Roadmap review".into(), created_at: Utc::now(), template: "auto".into(), status: "done".into(), ..Default::default() };
+        s.create_meeting(&m).unwrap();
+        let seg = Segment { id: 0, start_ms: 0, end_ms: 900, source: AudioSource::Mic, speaker: "me".into(), text: "helo".into() };
+        let id = s.add_segment("m-edit", &seg).unwrap();
+        assert_eq!(s.update_segment_text(id, "hello").unwrap(), "m-edit");
+        assert_eq!(s.segments("m-edit").unwrap()[0].text, "hello");
+        assert!(s.update_segment_text(id + 1, "nobody").is_err(), "an unknown segment is an error, not a silent no-op");
     }
 
     #[test]

@@ -205,6 +205,21 @@ fn after_front_matter(note: &str) -> Option<&str> {
     })
 }
 
+/// A note's text, or None when there is no note yet. Any other failure is an error: treating an
+/// unreadable note as empty would overwrite the user's text around the block.
+fn read_note(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Whether a meeting has anything to put in a note yet. A note is never written without it.
+pub fn worth_a_note(m: &Meeting, segs: &[Segment]) -> bool {
+    !segs.is_empty() || !m.notes.trim().is_empty() || !m.enhanced.trim().is_empty()
+}
+
 /// Write (or update) a meeting's note. `previous` is the path written last time, so a renamed
 /// meeting moves its file instead of leaving a duplicate. Returns the path written.
 pub fn export(m: &Meeting, segs: &[Segment], opts: &ExportOptions, previous: Option<&Path>) -> Result<PathBuf> {
@@ -214,10 +229,10 @@ pub fn export(m: &Meeting, segs: &[Segment], opts: &ExportOptions, previous: Opt
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).context("creating meetings folder")?;
     }
-    let mut existing = std::fs::read_to_string(&path).ok();
+    let mut existing = read_note(&path)?;
     if let Some(prev) = previous.filter(|p| *p != path && p.is_file()) {
         if existing.is_none() {
-            existing = std::fs::read_to_string(prev).ok();
+            existing = read_note(prev)?;
             // If the old note can't be moved it stays behind as a duplicate of the one written below.
             if let Err(e) = std::fs::rename(prev, &path) {
                 log::warn!("could not move {} to {}: {e}", prev.display(), path.display());
@@ -287,6 +302,67 @@ mod tests {
         assert!(!p2.exists() && p3.exists());
         assert!(std::fs::read_to_string(&p3).unwrap().contains("call Priya"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unreadable_tests {
+    use super::*;
+
+    fn vault() -> (PathBuf, ExportOptions) {
+        let dir = std::env::temp_dir().join(format!("milkrice-obs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("Meetings")).unwrap();
+        let opts = ExportOptions { root: dir.to_string_lossy().into(), ..Default::default() };
+        (dir, opts)
+    }
+
+    fn meeting(title: &str) -> Meeting {
+        Meeting { id: "m-unreadable".into(), title: title.into(), created_at: chrono::Utc::now(), notes: "new".into(), ..Default::default() }
+    }
+
+    /// Not UTF-8, so it can't be read as text, whoever runs the test (root reads any file).
+    const LATIN1: &[u8] = b"Notizen f\xfcr Z\xf6e\n";
+
+    #[test]
+    fn a_note_that_cant_be_read_is_left_alone_and_reported() {
+        let (dir, opts) = vault();
+        let m = meeting("Unreadable");
+        let path = note_path(&opts, &m);
+        std::fs::write(&path, LATIN1).unwrap();
+        let err = export(&m, &[], &opts, None).unwrap_err();
+        assert!(format!("{err:#}").contains("reading"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), LATIN1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_note_that_cant_be_read_is_not_moved() {
+        let (dir, opts) = vault();
+        let old = note_path(&opts, &meeting("Old title"));
+        std::fs::write(&old, LATIN1).unwrap();
+        let m = meeting("New title");
+        assert!(export(&m, &[], &opts, Some(&old)).is_err());
+        assert_eq!(std::fs::read(&old).unwrap(), LATIN1);
+        assert!(!note_path(&opts, &m).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_note_without_read_permission_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no arguments and can't fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads it anyway; the UTF-8 tests cover the same path
+        }
+        let (dir, opts) = vault();
+        let m = meeting("Locked");
+        let path = note_path(&opts, &m);
+        std::fs::write(&path, "mine\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(export(&m, &[], &opts, None).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

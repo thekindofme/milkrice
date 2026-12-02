@@ -121,21 +121,21 @@ fn simulate(model: &str, mic: &Path, system: &Path, provider: Option<Provider>) 
     };
     let t = Instant::now();
     if let Some((sys, prompt)) = llm::speaker_names_prompt(&m, &segs) {
-        let map = llm::parse_speaker_map(&llm::complete(p, "", &sys, &prompt)?);
+        let map = llm::parse_speaker_map(&llm::complete(p, "", &sys, &prompt, llm::REQUEST_TIMEOUT)?);
         println!("\nspeakers ({:?}, {:.1}s): {map:?}", p, t.elapsed().as_secs_f32());
         m.speakers.extend(map);
     }
     let t = Instant::now();
     let (sys, prompt) = llm::title_prompt(&m, &segs);
-    m.title = llm::complete(p, "", &sys, &prompt)?;
+    m.title = llm::complete(p, "", &sys, &prompt, llm::REQUEST_TIMEOUT)?;
     println!("title ({:.1}s): {}", t.elapsed().as_secs_f32(), m.title);
     let t = Instant::now();
     let (sys, prompt) = llm::enhance_prompt(&m, &segs);
-    let notes = llm::complete(p, "", &sys, &prompt)?;
+    let notes = llm::complete(p, "", &sys, &prompt, llm::REQUEST_TIMEOUT)?;
     println!("\nenhanced notes ({:.1}s):\n{notes}", t.elapsed().as_secs_f32());
     let t = Instant::now();
     let (sys, prompt) = llm::ask_prompt(&m, &segs, &[], "Who owns the release notes and when is the beta?");
-    println!("\nask ({:.1}s): {}", t.elapsed().as_secs_f32(), llm::complete(p, "", &sys, &prompt)?);
+    println!("\nask ({:.1}s): {}", t.elapsed().as_secs_f32(), llm::complete(p, "", &sys, &prompt, llm::REQUEST_TIMEOUT)?);
     Ok(())
 }
 
@@ -348,6 +348,18 @@ fn main() {
         }
         "skill" => {
             print!("{}", milkrice_core::agents_install::SKILL_MD);
+            return;
+        }
+        // Started by the app, not by people, so it isn't in the help.
+        "plugin" => {
+            let r = match &args[1..] {
+                [run, id] if run == "run" => milkrice_core::plugin::builtin::run(id),
+                _ => Err(anyhow!("usage: milkrice-cli plugin run <id>")),
+            };
+            if let Err(e) = r {
+                eprintln!("error: {e:#}");
+                std::process::exit(1);
+            }
             return;
         }
         "agents" => {

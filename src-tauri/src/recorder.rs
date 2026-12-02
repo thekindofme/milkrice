@@ -220,7 +220,7 @@ Reply with exactly one folder name from the list, or NONE. No other words.";
         if m.title.is_empty() { "Untitled" } else { &m.title },
         if with.is_empty() { "unknown".to_string() } else { with.join(", ") }
     );
-    let hint = match llm::complete(p, model, sys, &prompt) {
+    let hint = match llm::complete(p, model, sys, &prompt, llm::REQUEST_TIMEOUT) {
         Ok(out) => {
             let ans = out.lines().next().unwrap_or("").trim().trim_matches(|c: char| c == '"' || c == '.' || c == '*').to_string();
             match folders.iter().find(|f| f.name.eq_ignore_ascii_case(&ans)) {
@@ -343,7 +343,6 @@ pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
         state.voiceprints.lock().insert(id.clone(), result.clusterer);
         let _ = app2.emit("meeting-updated", json!({"id": id}));
         emit_rec_state(&app2);
-        crate::export::schedule(&app2, &id);
         // No AI provider chosen yet: never pick one implicitly. The note asks the user instead.
         if run_ai && state.settings().auto_enhance && state.settings().provider.is_some() {
             if let Err(e) = after_meeting(&app2, &id) {
@@ -481,7 +480,7 @@ pub fn after_meeting(app: &AppHandle, id: &str) -> Result<()> {
     if unnamed {
         set_busy(app, id, Some("Recognising speakers"));
         if let Some((sys, prompt)) = llm::speaker_names_prompt(&m, &segments) {
-            if let Ok(out) = llm::complete(p, &model, &sys, &prompt) {
+            if let Ok(out) = llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT) {
                 let cur = state.store.get_meeting(id)?.unwrap_or_default();
                 let (mut saved, mut guessed) = (cur.speakers, cur.speakers_guessed);
                 for (k, v) in llm::parse_speaker_map(&out) {
@@ -504,7 +503,7 @@ pub fn after_meeting(app: &AppHandle, id: &str) -> Result<()> {
     if m.title.trim().is_empty() || m.title == "New note" {
         set_busy(app, id, Some("Naming"));
         let (sys, prompt) = llm::title_prompt(&m, &segments);
-        if let Ok(t) = llm::complete(p, &model, &sys, &prompt) {
+        if let Ok(t) = llm::complete(p, &model, &sys, &prompt, llm::REQUEST_TIMEOUT) {
             let t = t.lines().next().unwrap_or("").trim().trim_matches('"').trim_end_matches('.').to_string();
             if !t.is_empty() && t.len() < 90 {
                 m.title = t;
@@ -540,7 +539,7 @@ pub fn enhance(app: &AppHandle, m: &Meeting, segments: &[Segment], p: llm::Provi
     let state = app.state::<AppState>();
     let m = &with_user_name(&state, m.clone());
     let (sys, prompt) = llm::enhance_prompt(m, segments);
-    let out = llm::complete(p, model, &sys, &prompt)?;
+    let out = llm::complete(p, model, &sys, &prompt, llm::REQUEST_TIMEOUT)?;
     state.store.set_field(&m.id, "enhanced", &out)?;
     let by = match p {
         llm::Provider::Claude => format!("claude:{}", if model.is_empty() { "haiku" } else { model }),
@@ -549,7 +548,6 @@ pub fn enhance(app: &AppHandle, m: &Meeting, segments: &[Segment], p: llm::Provi
     };
     state.store.set_field(&m.id, "enhanced_by", &by)?;
     state.store.set_field(&m.id, "enhanced_edited", "0")?;
-    crate::export::schedule(app, &m.id);
     let _ = app.emit("meeting-updated", json!({"id": m.id}));
     Ok(out)
 }

@@ -106,7 +106,7 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
         log::warn!("sync: skipped unreadable file {p}");
     }
     for id in &r.imported {
-        crate::export::schedule(app, id);
+        state.store.notify_changed(id);
         let _ = app.emit("meeting-updated", json!({"id": id}));
     }
     for id in r.requests {
@@ -134,8 +134,8 @@ fn pass(app: &AppHandle) -> anyhow::Result<()> {
                 drop(g);
                 let _ = app.emit("warning", format!("Couldn't write notes your iPhone asked for: {e}"));
             } else {
+                // `wake` below takes this lock.
                 drop(g);
-                crate::export::schedule(&app, &id);
             }
             wake(); // send the notes straight back
         });
