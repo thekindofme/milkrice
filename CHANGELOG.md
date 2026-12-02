@@ -4,6 +4,12 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 
 ## Unreleased
 
+- Fix: after hiding a meeting, an invisible Undo button stayed at the top of the window and could unhide it again; "Hide just this one" now keeps working when that occurrence is moved; "Hide every…" is offered on an occurrence edited on its own; Undo brings back a "meeting is starting" nudge the hide dismissed; Settings › Calendar always lists what is hidden
+- Fix: note titles no longer lose focus when Return commits a Japanese, Chinese or Korean candidate; pasting several lines keeps the caret where the paste ends; titles size correctly when the sidebar or chat pane changes the width; titles holding line breaks show on one line
+- Fix: one-off all-day events from iCal feeds showed on the previous day west of UTC (they were placed at UTC midnight, recurring ones at local midnight); moved occurrences of all-day series now replace the original; two invitations to single occurrences of the same series no longer show one twice and drop the other
+- Fix: Obsidian export no longer converts a note with Windows (CRLF) line endings to LF; your text outside Milkrice's block is kept exactly as it was
+- Sync: a meeting whose id can't be a file name is skipped and listed as a problem instead of stopping the whole pass
+- iPhone pairing: the "codes match" step shows how long is left and says plainly when the code expired, instead of failing after you confirm
 - Settings shows which build is running (version, commit, and "Dev build" for local builds), and `milkrice.log` records it at every launch
 - Fix: with AirPods or a headset as the output, their microphone could be mixed into the other participants' audio; switching output devices mid-call no longer shows a "call audio stopped" warning or duplicates audio
 - Call audio uses ScreenCaptureKit until System Audio Recording is allowed (Milkrice asks at launch), so the first recording after updating isn't silent

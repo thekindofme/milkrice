@@ -60,7 +60,9 @@ pub struct CalEvent {
 }
 
 impl CalEvent {
-    /// The id shared by every occurrence of a recurring event: `id` minus its `@<start>` suffix.
+    /// The id shared by every occurrence of a recurring event: `id` minus its `@<occurrence>`
+    /// suffix. EventKit can change an event's identifier when it moves to another calendar,
+    /// which makes it a different series here.
     pub fn series_id(&self) -> &str {
         self.id.rsplit_once('@').map(|(s, _)| s).unwrap_or(&self.id)
     }

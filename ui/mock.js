@@ -117,7 +117,7 @@
           meetings_from_others: db.sync.phone ? 3 : 0, unreadable: 0 }
       : { setup: false, icloud_available: !flag("nosync"), default_folder: "~/Library/Mobile Documents/com~apple~CloudDocs/Milkrice Sync", default_has_vault: false },
     sync_setup: () => { db.sync.setup = true; return handlers.sync_status(); },
-    sync_pair_start: () => { db.sync.polls = 0; let r = ""; for (let y = 0; y < 25; y++) for (let x = 0; x < 25; x++) if ((x * 7 + y * 13 + x * y) % 3 === 0 || ((x < 7 || x > 17) && y < 7) || (x < 7 && y > 17)) r += `<rect x="${x}" y="${y}" width="1" height="1"/>`; return { qr: "milkrice-pair:v1:AbC123preview", svg: `<svg viewBox="-2 -2 29 29" xmlns="http://www.w3.org/2000/svg"><rect x="-2" y="-2" width="29" height="29" fill="#fff"/><g fill="#1d1b16">${r}</g></svg>` }; },
+    sync_pair_start: () => { db.sync.polls = 0; let r = ""; for (let y = 0; y < 25; y++) for (let x = 0; x < 25; x++) if ((x * 7 + y * 13 + x * y) % 3 === 0 || ((x < 7 || x > 17) && y < 7) || (x < 7 && y > 17)) r += `<rect x="${x}" y="${y}" width="1" height="1"/>`; return { qr: "milkrice-pair:v1:AbC123preview", expires_in_ms: 10 * 60 * 1000, svg: `<svg viewBox="-2 -2 29 29" xmlns="http://www.w3.org/2000/svg"><rect x="-2" y="-2" width="29" height="29" fill="#fff"/><g fill="#1d1b16">${r}</g></svg>` }; },
     sync_pair_poll: () => (++db.sync.polls > 3 ? { name: "Alex's iPhone", code: "482915" } : null),
     sync_pair_accept: () => { db.sync.phone = true; return "Alex's iPhone"; },
     sync_pair_cancel: () => null,

@@ -89,7 +89,8 @@ impl Settings {
     }
 
     pub fn is_hidden(&self, ev: &CalEvent) -> bool {
-        self.hidden_events.iter().any(|h| if h.series { h.key == ev.series_id() } else { h.key == ev.id })
+        // An empty series key would match every event that has no identifier.
+        self.hidden_events.iter().any(|h| if h.series { !h.key.is_empty() && h.key == ev.series_id() } else { h.key == ev.id })
     }
 }
 
@@ -202,6 +203,16 @@ impl AppState {
         *self.settings.lock() = s;
         Ok(())
     }
+
+    /// Change settings and save them under one lock, so a concurrent change isn't lost.
+    pub fn update_settings<T>(&self, f: impl FnOnce(&mut Settings) -> T) -> anyhow::Result<T> {
+        let mut g = self.settings.lock();
+        let mut s = g.clone();
+        let out = f(&mut s);
+        self.store.set_setting("settings", &serde_json::to_string(&s)?)?;
+        *g = s;
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -254,5 +265,8 @@ mod tests {
         s.hidden_events = vec![HiddenEvent { key: mon.series_id().into(), title: "Yoga".into(), series: true, start: None }];
         assert!(s.is_hidden(&mon) && s.is_hidden(&tue));
         assert!(!s.is_hidden(&ev("ics:other@google.com@1700000000")));
+        // A series key from an event without an identifier hides nothing.
+        s.hidden_events = vec![HiddenEvent { key: String::new(), title: "?".into(), series: true, start: None }];
+        assert!(!s.is_hidden(&ev("@1700000000")));
     }
 }

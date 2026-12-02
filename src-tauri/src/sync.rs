@@ -198,12 +198,13 @@ pub fn pair_start() -> anyhow::Result<Value> {
     let p = with_vault(|_, v| Ok(Pairing::start(v)))?;
     let svg = desktop::qr_svg(&p.qr)?;
     let qr = p.qr.clone();
+    let expires_in_ms = p.remaining().as_millis() as u64;
     let mut g = rt().0.lock();
     if let Some(old) = g.pairing.take() {
         old.cancel();
     }
     g.pairing = Some(p);
-    Ok(json!({"qr": qr, "svg": svg}))
+    Ok(json!({"qr": qr, "svg": svg, "expires_in_ms": expires_in_ms}))
 }
 
 pub fn pair_poll() -> anyhow::Result<Option<desktop::Joining>> {

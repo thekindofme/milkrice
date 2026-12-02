@@ -271,10 +271,13 @@ mod imp {
                 .flatten()
                 .find_map(find_meeting_url);
             let cal = ev.calendar();
+            // Keyed by the occurrence's original date, so one that was moved keeps its id (and a
+            // "hide just this one" keeps hiding it).
+            let occurrence = ev.occurrenceDate().map(|d| to_utc(&d)).unwrap_or(start);
             let id = format!(
                 "{}@{}",
                 ev.eventIdentifier().map(|s| s.to_string()).unwrap_or_default(),
-                start.timestamp()
+                occurrence.timestamp()
             );
             Some(CalEvent {
                 id,
@@ -287,7 +290,8 @@ mod imp {
                 calendar: cal.as_ref().map(|c| c.title().to_string()).unwrap_or_default(),
                 calendar_color: cal.as_ref().and_then(|c| calendar_hex(c)),
                 all_day: ev.isAllDay(),
-                recurring: ev.hasRecurrenceRules(),
+                // An occurrence edited on its own can report no recurrence rules.
+                recurring: ev.hasRecurrenceRules() || ev.isDetached(),
             })
         }
     }

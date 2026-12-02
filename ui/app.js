@@ -65,7 +65,7 @@ function toast(msg, ms = 2600, action) {
     const b = document.createElement("button");
     b.className = "toast-act";
     b.textContent = action.label;
-    b.onclick = () => { t.classList.remove("show"); action.run(); };
+    b.onclick = () => { if (!t.classList.contains("show")) return; t.classList.remove("show"); action.run(); };
     t.append(b);
   }
   t.classList.add("show");
@@ -77,6 +77,8 @@ const fail = (e) => toast(String(e?.message ?? e));
 window.addEventListener("unhandledrejection", (e) => fail(e.reason));
 
 // ------------------------------------------------------------------ formatting
+// Titles from calendars and AI suggestions can hold line breaks; a title is one line.
+const oneLine = (s) => s.replace(/\s*[\r\n]+\s*/g, " ");
 const fmtTime = (d) => new Date(d).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const fmtDur = (ms) => {
   const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
@@ -425,9 +427,11 @@ function openHiddenPop(anchor) {
   pop.style.top = `${r.bottom + 6}px`;
   setTimeout(() => document.addEventListener("mousedown", ctxOutside, true), 0);
 }
-function renderHiddenSettings() {
+async function renderHiddenSettings() {
   const box = $("#hiddenEvs");
   if (!box) return;
+  // S.hidden is only filled when Coming up refreshes, which may not have happened yet.
+  S.hidden = await invoke("hidden_events").catch(() => S.hidden);
   box.innerHTML = S.hidden.length ? `<div class="row"><div class="rl"><b>Hidden meetings</b><span>Not shown in Coming up, and Milkrice won't nudge you or record them.</span></div></div>
     <div class="hid-list">${hiddenRowsHtml()}</div>` : "";
   box.querySelectorAll("[data-unhide]").forEach((b) => (b.onclick = () => unhideEvent(b.dataset.unhide)));
@@ -787,7 +791,7 @@ function renderNote(v, soft) {
   const tplOpts = (S.templates.length ? S.templates : [{ id: "auto", name: "Auto" }])
     .map((t) => `<option value="${t.id}" ${t.id === m.template ? "selected" : ""}>${esc(t.name)}</option>`).join("");
   let h = `<div class="page"><div class="note-head">
-    <textarea id="titleInput" class="title-input" rows="1" placeholder="Untitled meeting" spellcheck="false">${esc(m.title)}</textarea>
+    <textarea id="titleInput" class="title-input" rows="1" placeholder="Untitled meeting" spellcheck="false">${esc(oneLine(m.title ?? ""))}</textarea>
     <div class="meta">
       <span class="chip">${ICON.cal}${esc(new Date(m.created_at).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }))} · ${fmtTime(m.created_at)}</span>
       ${m.duration_ms ? `<span class="chip">${fmtDur(m.duration_ms)}</span>` : ""}
@@ -1048,7 +1052,10 @@ function chatHtml(d) {
 
 // Long titles wrap onto more lines rather than being clipped, so the whole title is always visible.
 function fitTitle(el) { if (!el) return; el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; }
-window.addEventListener("resize", () => fitTitle($("#titleInput")));
+// The column also changes width without a window resize (sidebar, chat pane), and the serif
+// face can arrive after the first measure; either leaves a wrapped title clipped.
+const titleSizer = new ResizeObserver(() => fitTitle($("#titleInput")));
+document.fonts?.ready.then(() => fitTitle($("#titleInput")));
 function autoGrow(el) { el.style.height = "auto"; el.style.height = Math.max(320, el.scrollHeight) + "px"; }
 
 let saveTimer = null;
@@ -1061,10 +1068,22 @@ function bindNote(v) {
   if (sn) sn.onclick = async () => { await invoke("dismiss_folder_suggestion", { meetingId: m.id }).catch(fail); await refreshDetail(); };
   const title = $("#titleInput");
   fitTitle(title);
+  titleSizer.disconnect();
+  titleSizer.observe(title.parentElement);
   // A title is one line of text that wraps to fit, so Return leaves the field instead of adding a line break.
-  title.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); title.blur(); } };
+  // WebKit sends the Return that commits a Japanese, Chinese or Korean candidate with
+  // isComposing false but keyCode 229; that one must not leave the field.
+  title.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); title.blur(); } };
+  title.onpaste = (e) => {
+    const text = e.clipboardData?.getData("text/plain");
+    if (text == null || !/[\r\n]/.test(text)) return;
+    e.preventDefault();
+    // Keeps the caret where the paste ends, which assigning title.value would not.
+    title.setRangeText(oneLine(text).trim(), title.selectionStart, title.selectionEnd, "end");
+    title.dispatchEvent(new Event("input"));
+  };
   title.oninput = () => {
-    if (/[\r\n]/.test(title.value)) title.value = title.value.replace(/\s*[\r\n]+\s*/g, " ");
+    if (/[\r\n]/.test(title.value)) title.value = oneLine(title.value);
     fitTitle(title);
     clearTimeout(title._t); title._t = setTimeout(() => invoke("update_meeting", { id: m.id, field: "title", value: title.value }).then(loadMeetings), 400); m.title = title.value; };
   const ed = $("#notesEditor");
@@ -1610,46 +1629,6 @@ async function loadSync() {
     if (!confirm("Stop syncing on this Mac? Your meetings stay here. The key is removed from this Mac, so you'd need to set up sync again to rejoin.")) return;
     try { await invoke("sync_leave"); loadSync(); } catch (e) { fail(e); }
   };
-}
-
-async function startPairing() {
-  const box = $("#syncBox");
-  let inv;
-  try { inv = await invoke("sync_pair_start"); } catch (e) { fail(e); return; }
-  const started = Date.now();
-  S.pairing = true;
-  const stop = async (cancel) => {
-    clearInterval(S.pairTimer); S.pairTimer = null; S.pairing = false;
-    if (cancel) await invoke("sync_pair_cancel").catch(() => {});
-    loadSync();
-  };
-  box.innerHTML = `<div class="pair">
-      <div class="pair-qr">${inv.svg}</div>
-      <div class="pair-text"><b>Scan this with your iPhone</b>
-        <ol class="steps-mini"><li>Open Milkrice on your iPhone.</li><li>Settings › Sync with Mac › <b>Pair with my Mac</b>.</li><li>Point the camera at this code.</li></ol>
-        <p class="hint" id="pairState"><span class="spin"></span> Waiting for your iPhone…</p>
-        <details class="pair-paste"><summary class="hint">No camera? Paste a code instead</summary><code>${esc(inv.qr)}</code> <button class="btn small" id="pairCopy">Copy</button></details>
-        <button class="link" id="pairCancel">Cancel</button></div></div>`;
-  $("#pairCancel").onclick = () => stop(true);
-  $("#pairCopy").onclick = () => navigator.clipboard.writeText(inv.qr).then(() => toast("Copied"));
-  S.pairTimer = setInterval(async () => {
-    if (!$("#syncBox")) { stop(true); return; }
-    if (Date.now() - started > 10 * 60 * 1000) { toast("Pairing timed out. Try again."); stop(true); return; }
-    let j;
-    try { j = await invoke("sync_pair_poll"); } catch (e) { fail(e); stop(true); return; }
-    if (!j) return;
-    clearInterval(S.pairTimer); S.pairTimer = null;
-    const t = $(".pair-text");
-    t.innerHTML = `<b>“${esc(j.name)}” wants to join</b>
-      <p>Check that your iPhone shows the same code:</p>
-      <p class="pair-code">${esc(j.code.slice(0, 3))} ${esc(j.code.slice(3))}</p>
-      <div style="display:flex;gap:10px;align-items:center"><button class="btn small primary" id="pairYes">The codes match</button><button class="link" id="pairNo">They don't match</button></div>`;
-    $("#pairYes").onclick = async () => {
-      try { const name = await invoke("sync_pair_accept"); toast(`Paired with ${name}`, 3500); } catch (e) { fail(e); }
-      stop(false);
-    };
-    $("#pairNo").onclick = () => { toast("Not paired. Nothing was shared."); stop(true); };
-  }, 1000);
 }
 
 async function loadCalendarSources() {

@@ -537,7 +537,9 @@ body:has(#devPop) #sysWarn { display: none; }
 .build-info .mono { font-family: var(--mono); }
 .build-info .dev-tag { color: var(--ember); font-weight: 600; }
 /* Hiding calendar meetings: ⋯ on hover, undo toast, and the list of hidden ones. */
-.toast.has-action { display: flex; align-items: center; gap: 14px; pointer-events: auto; }
+.toast.has-action { display: flex; align-items: center; gap: 14px; }
+/* Only while it shows: a faded toast would leave an invisible Undo button over the title. */
+.toast.show.has-action { pointer-events: auto; }
 .toast-act { border: 0; background: none; padding: 0; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .event-card .ev-more { width: 28px; height: 28px; opacity: 0; transition: opacity 0.12s; }
 .event-card:hover .ev-more, .event-card .ev-more:focus-visible { opacity: 1; }

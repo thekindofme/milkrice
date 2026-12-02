@@ -100,6 +100,11 @@ impl Pairing {
         Instant::now() >= self.deadline
     }
 
+    /// Time left before this code stops working, so the screen can say when to confirm by.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
     /// The phone that answered, once one has. The first request that authenticates is kept;
     /// later ones (another phone, someone who photographed the QR) are not looked at.
     pub fn poll(&mut self) -> Result<Option<Joining>> {
