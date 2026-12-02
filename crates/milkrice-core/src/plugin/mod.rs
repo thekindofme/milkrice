@@ -227,8 +227,14 @@ impl Host {
     /// Add a plugin. It starts on its first event.
     pub fn enable(&self, spec: PluginSpec, settings: Value) -> Result<()> {
         let mut sup = self.sup.lock();
-        if matches!(*sup, Sup::Closed) {
-            bail!("the plugin host has shut down");
+        match *sup {
+            Sup::Closed => bail!("the plugin host has shut down"),
+            // Started before anything is added, so a failed start leaves no half-enabled plugin.
+            Sup::NotStarted => {
+                let shared = self.shared.clone();
+                *sup = Sup::Running(std::thread::Builder::new().name("plugin supervisor".into()).spawn(move || supervise(&shared))?);
+            }
+            Sup::Running(_) => {}
         }
         let mut boards = self.shared.boards.lock();
         if boards.iter().any(|b| b.id == spec.id) {
@@ -240,10 +246,6 @@ impl Host {
         // Sent under the boards lock, so the supervisor's slots stay in the boards' order.
         self.shared.cmds.0.send(Cmd::Enable(Arc::new(spec)))?;
         drop(boards);
-        if matches!(*sup, Sup::NotStarted) {
-            let shared = self.shared.clone();
-            *sup = Sup::Running(std::thread::Builder::new().name("plugin supervisor".into()).spawn(move || supervise(&shared))?);
-        }
         self.shared.active.store(true, Ordering::Release);
         Ok(())
     }
