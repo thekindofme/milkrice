@@ -1,0 +1,40 @@
+=== Meetings/2026-03-05 Beta launch sync.md
+---
+title: "Beta launch sync"
+date: 2026-03-05
+time: "10:30"
+duration_min: 31
+attendees: ["[[Priya Shah]]", "[[Daniel Brooks]]"]
+tags: [meeting, milkrice]
+summary_by: "claude:haiku"
+transcript_model: "parakeet-v2"
+call_link: "https://meet.example.com/abc-defg-hij?pwd=\"x\""
+milkrice_id: m-present
+---
+<!-- milkrice:start — Milkrice updates this block; write your own notes outside it -->
+# Beta launch sync
+
+[[2026-03-05]] · 10:30 · 31 min · with [[Priya Shah]], [[Daniel Brooks]]
+
+## Summary
+> [!info] AI summary (edited by you)
+> Written by claude:haiku from the transcript and your notes. It may contain mistakes.
+
+### Decisions
+- Ship Friday
+
+## My notes
+
+beta date?
+
+## Transcript
+> [!quote]- Transcript (4 lines · speech-to-text by parakeet-v2 on this Mac)
+>
+> **00:00 Me:** Morning, shall we start?
+>
+> **00:04 [[Priya Shah]]:** Yes, the beta date first.
+> Friday works.
+>
+> **00:12 Speaker 2:** I'll draft the release notes.
+
+<!-- milkrice:end -->
