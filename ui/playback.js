@@ -264,7 +264,7 @@ function bindAudio() {
   $("#audioDelete").onclick = async () => {
     if (!confirm("Delete this meeting's recording? The transcript and notes stay.")) return;
     stopPlayer();
-    await invoke("delete_meeting_audio", { id: S.meetingId }).catch(fail);
+    try { await invoke("delete_meeting_audio", { id: S.meetingId }); } catch (e) { fail(e); return; }
     S.detail.audio = []; render();
   };
 }
