@@ -48,6 +48,8 @@ jobs:
         run: cargo test -p milkrice-core -p milkrice-sync --all-features
       - name: Test (sync without the desktop feature)
         run: cargo test -p milkrice-sync
+      - name: Plugin host timing (release)
+        run: cargo test -p milkrice-core --release --test plugin_perf -- --ignored
       # Runners are on UTC, where a local-midnight bug can't show. Calendar dates are checked
       # again west and east of UTC.
       - name: Test core in other time zones
@@ -74,3 +76,5 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Plugin host timing (release)
+        run: cargo test -p milkrice-core --release --test plugin_perf -- --ignored

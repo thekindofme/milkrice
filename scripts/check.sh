@@ -27,12 +27,16 @@ if [ "$(uname)" = "Darwin" ]; then
   cargo clippy --workspace --all-targets -- -D warnings
   step "Tests (workspace)"
   cargo test --workspace
+  step "Plugin host timing (release)"
+  cargo test -p milkrice-core --release --test plugin_perf -- --ignored
 else
   step "Clippy (core, sync)"
   cargo clippy -p milkrice-core -p milkrice-sync --all-targets --all-features -- -D warnings -A dead_code
   step "Tests (core, sync)"
   cargo test -p milkrice-core -p milkrice-sync --all-features
   cargo test -p milkrice-sync
+  step "Plugin host timing (release)"
+  cargo test -p milkrice-core --release --test plugin_perf -- --ignored
   printf '\nNot checked on Linux: src-tauri and the macOS-only parts of milkrice-core. CI covers them.\n'
 fi
 
