@@ -464,9 +464,13 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn update_segment_text(&self, id: i64, text: &str) -> Result<()> {
-        self.conn.lock().execute("UPDATE segments SET text=?1 WHERE id=?2", params![text, id])?;
-        Ok(())
+    /// Returns the segment's meeting id so the caller can re-export that meeting.
+    pub fn update_segment_text(&self, id: i64, text: &str) -> Result<String> {
+        self.conn
+            .lock()
+            .query_row("UPDATE segments SET text=?1 WHERE id=?2 RETURNING meeting_id", params![text, id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("no transcript segment {id}"))
     }
 
     /// Move every segment of one speaker key to another (merging speakers).
@@ -728,6 +732,20 @@ mod tests {
         assert!(s.folders_of("m1").unwrap().is_empty());
         assert!(s.get_meeting("m1").unwrap().is_some(), "deleting a folder keeps its notes");
         assert!(s.series_folders("acme kickoff").unwrap().is_empty());
+    }
+
+    #[test]
+    fn segment_edit_names_its_meeting() {
+        let dir = std::env::temp_dir().join(format!("milkrice-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("t.sqlite")).unwrap();
+        let m = Meeting { id: "m-edit".into(), title: "Roadmap review".into(), created_at: Utc::now(), template: "auto".into(), status: "done".into(), ..Default::default() };
+        s.create_meeting(&m).unwrap();
+        let seg = Segment { id: 0, start_ms: 0, end_ms: 900, source: AudioSource::Mic, speaker: "me".into(), text: "helo".into() };
+        let id = s.add_segment("m-edit", &seg).unwrap();
+        assert_eq!(s.update_segment_text(id, "hello").unwrap(), "m-edit");
+        assert_eq!(s.segments("m-edit").unwrap()[0].text, "hello");
+        assert!(s.update_segment_text(id + 1, "nobody").is_err(), "an unknown segment is an error, not a silent no-op");
     }
 
     #[test]

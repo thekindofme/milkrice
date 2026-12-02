@@ -611,8 +611,10 @@ pub fn update_meeting(app: AppHandle, state: State<AppState>, id: String, field:
 }
 
 #[tauri::command]
-pub fn update_segment(state: State<AppState>, id: i64, text: String) -> R<()> {
-    state.store.update_segment_text(id, &text).map_err(e)
+pub fn update_segment(app: AppHandle, state: State<AppState>, id: i64, text: String) -> R<()> {
+    let meeting_id = state.store.update_segment_text(id, &text).map_err(e)?;
+    crate::export::schedule(&app, &meeting_id);
+    Ok(())
 }
 
 #[tauri::command]
