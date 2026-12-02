@@ -195,7 +195,10 @@ fn slow_done_fails_each_event_and_never_switches_off() {
 
 #[test]
 fn stderr_flood_is_capped_at_two_log_files() {
-    fault("stderr-flood", true, fast(), |rig, id| {
+    // The flood is 10 MiB through `tr`, which a loaded machine can't finish in `fast()`'s event
+    // deadline. The deadline isn't what this test is about.
+    let limits = Limits { event: LONG, ..fast() };
+    fault("stderr-flood", true, limits, |rig, id| {
         rig.edit("m-1");
         rig.wait_for(id, "the event", LONG, wrote("m-1"));
         let size = |name: &str| std::fs::metadata(rig.root.join("plugin-logs").join(name)).map(|m| m.len()).unwrap_or(0);

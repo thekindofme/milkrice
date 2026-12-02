@@ -12,6 +12,12 @@ fn finished(meeting: &str) -> impl Fn(&milkrice_core::plugin::Status) -> bool + 
     move |s| s.last == Some(Report::Plugin { kind: StatusKind::Wrote, meeting_id: Some(meeting.into()), error: None })
 }
 
+/// For plugins that behave: `fast()`, but with deadlines that `sh` on a loaded machine can't
+/// miss, so a slow event isn't killed and retried behind the test's back.
+fn calm() -> Limits {
+    Limits { event: Duration::from_secs(10), stuck: Duration::from_secs(10), ..fast() }
+}
+
 fn stdin_lines(rig: &Rig, id: &PluginId) -> Vec<serde_json::Value> {
     rig.read(id, "stdin").lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
@@ -31,7 +37,7 @@ fn a_plugin_hears_of_changes_in_order_with_its_settings_and_none_of_the_apps_sec
     // Edition 2021: setting the environment is safe, and this binary's tests take turns.
     std::env::set_var("SECRET_TOKEN", "made-up-secret");
     std::env::set_var("MILKRICE_TEST_OBSIDIAN", "1");
-    let rig = Rig::new(fast());
+    let rig = Rig::new(calm());
     let id = rig.enable_with("record-stdin", true, serde_json::json!({ "vault": "/made-up/vault" }));
 
     rig.publish(Change::Started("m-live".into()));
@@ -78,7 +84,7 @@ fn a_plugin_hears_of_changes_in_order_with_its_settings_and_none_of_the_apps_sec
 fn a_burst_of_settings_arrives_as_the_last_value_without_a_restart() {
     let _turn = serial();
     let base = Baseline::take();
-    let rig = Rig::new(fast());
+    let rig = Rig::new(calm());
     let id = rig.enable("record-stdin", true);
     rig.edit("m-1");
     rig.wait_for(&id, "the first event", Duration::from_secs(5), finished("m-1"));
@@ -102,7 +108,7 @@ fn a_burst_of_settings_arrives_as_the_last_value_without_a_restart() {
 fn an_idle_plugin_is_stopped_and_starts_again_with_a_fresh_hello() {
     let _turn = serial();
     let base = Baseline::take();
-    let rig = Rig::new(Limits { idle: Duration::from_millis(300), ..fast() });
+    let rig = Rig::new(Limits { idle: Duration::from_millis(300), ..calm() });
     let id = rig.enable("record-stdin", true);
     rig.edit("m-1");
     rig.wait_for(&id, "the first event", Duration::from_secs(5), finished("m-1"));
@@ -142,7 +148,7 @@ fn outcomes(rx: &crossbeam_channel::Receiver<(String, Outcome)>, n: usize, timeo
 fn meetings_asked_for_now_skip_the_debounce_and_each_reports_how_it_ended() {
     let _turn = serial();
     let base = Baseline::take();
-    let rig = Rig::new(Limits { debounce: Duration::from_secs(60), ..fast() });
+    let rig = Rig::new(Limits { debounce: Duration::from_secs(60), ..calm() });
     let id = rig.enable("record-stdin", true);
     rig.publish(Change::Started("m-live".into()));
     let names = ["m-a", "m-b", "m-live"].map(String::from);
@@ -192,7 +198,7 @@ fn a_meeting_that_never_finishes_is_answered_failed_and_shutdown_closes_the_rest
 fn settings_changed_just_before_a_meeting_reach_the_plugin_first() {
     let _turn = serial();
     let base = Baseline::take();
-    let rig = Rig::new(fast());
+    let rig = Rig::new(calm());
     let id = rig.enable("record-stdin", true);
     for n in 0..10 {
         rig.host.set_settings(&id, serde_json::json!({ "n": n })).unwrap();
