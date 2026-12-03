@@ -20,3 +20,11 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-11-29,direct,,,hero,,,US,android,2
 2026-11-29,direct,,,nav,,,US,android,1
 2026-11-30,direct,,,nav,,,US,windows,1
+2026-12-02,direct,,,cta,,,BR,mac,1
+2026-12-02,direct,,,faq,,,MY,mac,1
+2026-12-02,direct,,,hero,,,UA,mac,1
+2026-12-02,direct,,,nav,,,BR,mac,1
+2026-12-02,site,,,cta,/,,GB,windows,1
+2026-12-02,site,,,faq,/,,GB,windows,1
+2026-12-02,site,,,hero,/,,GB,windows,1
+2026-12-02,site,,,nav,/,,GB,windows,1
