@@ -61,3 +61,8 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-07,direct,,,nav,,,NL,android,1
 2026-12-07,direct,,,nav,,,SG,ios,1
 2026-12-07,www.google.com,,,cta,,www.google.com,SG,windows,1
+2026-12-10,site,,,cta,/,,GB,windows,1
+2026-12-10,site,,,faq,/,,GB,windows,1
+2026-12-10,site,,,hero,/,,GB,windows,1
+2026-12-10,site,,,nav,/,,GB,windows,1
+2026-12-11,direct,,,nav,,,US,windows,1
