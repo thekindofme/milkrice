@@ -6,12 +6,16 @@
     "main"
   ],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-start-dragging",
-    "core:window:allow-set-focus",
-    "notification:default",
-    "opener:default",
     "dialog:allow-open",
-    "updater:default"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://*" },
+        { "url": "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension" }
+      ]
+    }
   ]
 }

@@ -38,7 +38,7 @@ pub fn find_meeting_url(text: &str) -> Option<String> {
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ']' | '\\'))
             .unwrap_or(tail.len());
         let candidate = tail[..end].trim_end_matches(['.', ',', ';', '>']);
-        if is_meeting_host(host_of(candidate)) {
+        if meeting_link(candidate).is_some_and(|url| url.host_str().is_some_and(is_meeting_host)) {
             return Some(candidate.to_string());
         }
         rest = &tail["https://".len()..];
@@ -46,10 +46,12 @@ pub fn find_meeting_url(text: &str) -> Option<String> {
     None
 }
 
-fn host_of(url: &str) -> &str {
-    let s = url.strip_prefix("https://").unwrap_or(url);
-    let end = s.find(['/', '?', '#', ':']).unwrap_or(s.len());
-    &s[..end]
+pub(crate) fn meeting_link(candidate: &str) -> Option<reqwest::Url> {
+    if !candidate.starts_with("https://") || candidate.contains(['\\', '\r', '\n', '\t']) {
+        return None;
+    }
+    let url = reqwest::Url::parse(candidate).ok()?;
+    (url.has_host() && url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
 fn is_meeting_host(host: &str) -> bool {

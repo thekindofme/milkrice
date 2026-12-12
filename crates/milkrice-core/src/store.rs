@@ -306,7 +306,7 @@ impl Store {
                         template: r.get(10)?,
                         status: r.get(11)?,
                         speakers: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
-                        meeting_url: r.get(13)?,
+                        meeting_url: r.get::<_, Option<String>>(13)?.filter(|url| crate::calendar::meeting_link(url).is_some()),
                         enhanced_by: r.get(14)?,
                         stt_model: r.get(15)?,
                         export_path: r.get(16)?,
@@ -768,6 +768,8 @@ mod tests {
             &Segment { id: 0, start_ms: 0, end_ms: 1000, source: AudioSource::Mic, speaker: "me".into(), text: "budget is approved".into() },
         )
         .unwrap();
+        s.set_field("m1", "meeting_url", "file:///tmp/meeting").unwrap();
+        assert!(s.get_meeting("m1").unwrap().unwrap().meeting_url.is_none());
         s.set_field("m1", "notes", "hello").unwrap();
         assert_eq!(s.get_meeting("m1").unwrap().unwrap().notes, "hello");
         assert_eq!(s.list_meetings(Some("budget"), 10).unwrap().len(), 1);
