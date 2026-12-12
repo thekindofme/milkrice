@@ -1,4 +1,3 @@
-// Milkrice UI — vanilla JS, no build step.
 "use strict";
 
 const T = window.__TAURI__;

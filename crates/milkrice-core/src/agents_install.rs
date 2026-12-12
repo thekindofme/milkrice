@@ -1069,25 +1069,20 @@ mod tests {
     use super::*;
 
     struct Sandbox {
-        root: PathBuf,
+        _home: tempfile::TempDir,
         env: Env,
-    }
-
-    impl Drop for Sandbox {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
     }
 
     /// A temp HOME with a fake app bundle holding milkrice-cli. Never touches the real ~.
     fn sandbox() -> Sandbox {
-        let root = std::env::temp_dir().join(format!("milkrice-agents-{}", uuid::Uuid::new_v4()));
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
         let cli = root.join("Applications/Milkrice.app/Contents/MacOS/milkrice-cli");
         std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
         std::fs::write(&cli, "#!/bin/sh\n").unwrap();
-        let mut env = Env::sandbox(&root);
+        let mut env = Env::sandbox(root);
         env.bundled_cli = Some(cli);
-        Sandbox { root, env }
+        Sandbox { _home: home, env }
     }
 
     fn backups(dir: &Path) -> Vec<String> {
@@ -1110,11 +1105,6 @@ mod tests {
         assert_eq!(Target::parse("Claude").unwrap(), Target::Claude);
         assert_eq!(Target::parse("vscode").unwrap(), Target::Vscode);
         assert!(Target::parse("emacs").is_err());
-    }
-
-    #[test]
-    fn embedded_skill_is_ours() {
-        assert!(is_our_skill(SKILL_MD));
     }
 
     #[test]

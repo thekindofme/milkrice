@@ -83,7 +83,6 @@ fn yaml_str(s: &str) -> String {
     serde_json::Value::String(s.to_owned()).to_string()
 }
 
-/// Where a meeting's note lives: <root>/<folder>/<YYYY-MM-DD> <title>.md
 fn note_path(opts: &ExportOptions, m: &Meeting) -> PathBuf {
     let local = m.created_at.with_timezone(&chrono::Local);
     Path::new(&opts.root).join(&opts.folder).join(format!("{} {}.md", local.format("%Y-%m-%d"), sanitize(&m.title)))
@@ -93,7 +92,6 @@ fn link(name: &str, on: bool) -> String {
     if on { format!("[[{}]]", sanitize(name)) } else { name.to_string() }
 }
 
-/// The Milkrice-owned block (front matter is handled separately).
 fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> String {
     let mut o = format!("{START}\n");
     let local = m.created_at.with_timezone(&chrono::Local);
@@ -343,14 +341,12 @@ mod tests {
         assert!(text.starts_with("---\ntitle: \"Beta launch: sync\""));
         assert!(text.contains("[[Priya Shah]]"));
         assert!(text.contains("> [!quote]- Transcript"));
-        // User adds their own notes outside the block; re-export keeps them.
         std::fs::write(&p, format!("{text}\n## Follow-ups\n- call Priya\n")).unwrap();
         m.enhanced = "### Decisions\n- Ship Monday".into();
         let p2 = export(&m, &segs, &opts, Some(&p)).unwrap();
         let t2 = std::fs::read_to_string(&p2).unwrap();
         assert!(t2.contains("Ship Monday") && !t2.contains("Ship Friday"));
         assert!(t2.contains("## Follow-ups\n- call Priya"));
-        // Renaming the meeting moves the file and keeps the user's text.
         m.title = "Beta launch retro".into();
         let p3 = export(&m, &segs, &opts, Some(&p2)).unwrap();
         assert!(!p2.exists() && p3.exists());
@@ -406,7 +402,6 @@ mod edge_tests {
         assert!(b.contains("_No notes taken._"));
         assert!(!b.contains("## Transcript"), "no transcript section without segments");
         assert!(!b.contains("## Summary"));
-        // Segments with only whitespace don't produce lines either.
         let b = render_block(&m, &[seg("s1", 0, "  ")], &ExportOptions::default());
         assert!(!b.contains("**00:00"));
     }
@@ -417,7 +412,6 @@ mod edge_tests {
         let segs = vec![seg("s1", 2 * 3_600_000 + 5_000, "first line\nsecond line"), seg("me", 2 * 3_600_000 + 9_000, "ok")];
         let b = render_block(&m, &segs, &ExportOptions::default());
         assert!(b.contains("**120:05 Speaker 1:**"), "{b}");
-        // Every transcript line must stay inside the collapsed "> " callout.
         let transcript: Vec<&str> = b.lines().skip_while(|l| !l.starts_with("## Transcript")).skip(1).take_while(|l| !l.is_empty()).collect();
         assert!(transcript.iter().all(|l| l.starts_with('>')), "{transcript:#?}");
         assert!(b.contains("second line"));
@@ -425,33 +419,27 @@ mod edge_tests {
 
     #[test]
     fn merge_handles_crlf_notes_without_duplicating_front_matter() {
-        // A note edited on another device or by a sync tool may come back with CRLF endings.
         let existing = format!("---\r\nmilkrice_id: abc\r\ntitle: \"Old\"\r\n---\r\n{START}\r\nold\r\n{END}\r\nmine\r\n");
         let out = merge(&existing, "---\nmilkrice_id: abc\n---\n", &format!("{START}\nnew\n{END}\n"));
         assert_eq!(out.matches("milkrice_id").count(), 1, "{out}");
         assert!(out.contains("new") && !out.contains("\nold") && out.contains("mine"), "{out}");
-        // The user's text keeps its CRLF endings, and Milkrice's parts match them.
         assert!(out.ends_with("\r\nmine\r\n"), "{out:?}");
         assert!(!out.replace("\r\n", "").contains('\n'), "bare LF in {out:?}");
-        // Merging again is stable.
         assert_eq!(merge(&out, "---\nmilkrice_id: abc\n---\n", &format!("{START}\nnew\n{END}\n")), out);
     }
 
     #[test]
-    fn merge_keeps_a_crlf_note_without_a_block_in_crlf() {
-        let out = merge("my own text\r\nsecond line\r\n", "---\nmilkrice_id: a\n---\n", &format!("{START}\nB\n{END}\n"));
-        assert!(out.contains("my own text\r\nsecond line\r\n"), "{out:?}");
-        assert!(!out.replace("\r\n", "").contains('\n'), "bare LF in {out:?}");
-    }
-
-    #[test]
-    fn merge_into_note_without_block_keeps_user_text_once() {
-        let out = merge("my own text\n", "---\nmilkrice_id: a\n---\n", &format!("{START}\nB\n{END}\n"));
-        assert_eq!(out.matches("my own text").count(), 1);
-        assert!(out.starts_with("---\nmilkrice_id: a\n---\n"));
-        // Merging the result again is stable.
-        let again = merge(&out, "---\nmilkrice_id: a\n---\n", &format!("{START}\nB\n{END}\n"));
-        assert_eq!(again.matches("my own text").count(), 1);
-        assert_eq!(again.matches(START).count(), 1);
+    fn merge_into_note_without_block_preserves_text_and_line_endings() {
+        let front = "---\nmilkrice_id: a\n---\n";
+        let block = format!("{START}\nB\n{END}\n");
+        for nl in ["\n", "\r\n"] {
+            let text = format!("my own text{nl}second line{nl}");
+            let out = merge(&text, front, &block);
+            assert!(out.starts_with(&front.replace('\n', nl)));
+            assert_eq!(out.matches(&text).count(), 1);
+            assert_eq!(out.matches(START).count(), 1);
+            assert!(!out.replace(nl, "").contains('\n'));
+            assert_eq!(merge(&out, front, &block), out);
+        }
     }
 }
