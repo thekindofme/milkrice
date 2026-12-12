@@ -8,6 +8,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// Fields the webview may edit directly. Paths and provenance are maintained by the engine.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingEdit {
+    Title,
+    Notes,
+    Template,
+    Enhanced,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Meeting {
     pub id: String,
@@ -346,7 +356,22 @@ impl Store {
         .optional()?)
     }
 
-    /// Update a single editable text/json field.
+    pub fn edit_meeting(&self, id: &str, field: MeetingEdit, value: &str) -> Result<()> {
+        match field {
+            MeetingEdit::Title => self.set_field(id, "title", value),
+            MeetingEdit::Notes => self.set_field(id, "notes", value),
+            MeetingEdit::Template => self.set_field(id, "template", value),
+            MeetingEdit::Enhanced => {
+                // Regeneration checks this flag before replacing a user's edits.
+                self.conn.lock().execute(
+                    "UPDATE meetings SET enhanced=?1, enhanced_edited=1 WHERE id=?2",
+                    params![value, id],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
     pub fn set_field(&self, id: &str, field: &str, value: &str) -> Result<()> {
         const ALLOWED: &[&str] =
             &["title", "notes", "enhanced", "template", "status", "speakers", "attendees", "meeting_url", "enhanced_by", "stt_model", "export_path", "enhanced_edited", "speakers_guessed"];
@@ -775,9 +800,13 @@ mod tests {
         assert_eq!(s.list_meetings(Some("budget"), 10).unwrap().len(), 1);
         assert_eq!(s.list_meetings(None, 10).unwrap().len(), 1);
         assert!(s.set_field("m1", "id; DROP", "x").is_err());
-        s.set_field("m1", "enhanced_edited", "1").unwrap();
+        for internal in ["export_path", "status", "meeting_url", "enhanced_by"] {
+            assert!(serde_json::from_value::<MeetingEdit>(serde_json::json!(internal)).is_err());
+        }
+        s.edit_meeting("m1", serde_json::from_str(r#""enhanced""#).unwrap(), "Edited summary").unwrap();
         s.set_field("m1", "speakers_guessed", r#"["s1"]"#).unwrap();
         let got = s.get_meeting("m1").unwrap().unwrap();
+        assert_eq!(got.enhanced, "Edited summary");
         assert!(got.enhanced_edited);
         assert_eq!(got.speakers_guessed, vec!["s1".to_string()]);
         s.delete_meeting("m1").unwrap();

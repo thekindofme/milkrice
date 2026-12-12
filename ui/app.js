@@ -1084,7 +1084,7 @@ function bindNote(v) {
   title.oninput = () => {
     if (/[\r\n]/.test(title.value)) title.value = oneLine(title.value);
     fitTitle(title);
-    clearTimeout(title._t); title._t = setTimeout(() => invoke("update_meeting", { id: m.id, field: "title", value: title.value }).then(loadMeetings), 400); m.title = title.value; };
+    clearTimeout(title._t); title._t = setTimeout(() => invoke("update_meeting", { id: m.id, field: "title", value: title.value }).then(loadMeetings).catch(fail), 400); m.title = title.value; };
   const ed = $("#notesEditor");
   if (ed) ed.oninput = () => {
     autoGrow(ed);
@@ -1094,7 +1094,7 @@ function bindNote(v) {
   };
   v.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => { S.tab = b.dataset.tab; render(); if (S.tab === "ask") setTimeout(() => $("#askInput")?.focus(), 0); }));
   const tsel = $("#tplSelect");
-  if (tsel) tsel.onchange = (e) => { m.template = e.target.value; invoke("update_meeting", { id: m.id, field: "template", value: e.target.value }); };
+  if (tsel) tsel.onchange = (e) => { m.template = e.target.value; invoke("update_meeting", { id: m.id, field: "template", value: e.target.value }).catch(fail); };
   const tm = $("#toggleMine");
   if (tm) tm.onclick = () => { S.showMine = !S.showMine; render(); };
   const rg = $("#regen");
