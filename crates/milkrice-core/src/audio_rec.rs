@@ -99,10 +99,12 @@ impl AudioRecorder {
     /// `base` is the output path without extension, e.g. .../audio/<meeting>/<offset_ms>.
     pub fn create(base: &Path) -> Result<Self> {
         if let Some(dir) = base.parent() {
+            anyhow::ensure!(!dir.is_symlink() && !dir.parent().is_some_and(Path::is_symlink), "recording directory is a symbolic link");
             std::fs::create_dir_all(dir)?;
         }
         // In progress under a name `recordings` skips until it is finished.
-        let out = hound::WavWriter::create(base.with_extension("rec.wav"), spec())?;
+        let raw = std::fs::File::create_new(base.with_extension("rec.wav"))?;
+        let out = hound::WavWriter::new(std::io::BufWriter::new(raw), spec())?;
         Ok(Self {
             base: base.to_path_buf(),
             out,
@@ -206,12 +208,12 @@ impl AudioRecorder {
             self.peaks.call.push(level(b, n));
         }
         self.out.finalize()?;
-        if let Ok(json) = serde_json::to_vec(&self.peaks) {
-            let _ = std::fs::write(self.base.with_extension("peaks.json"), json);
+        if let Err(e) = save_peaks(&self.base, &self.peaks) {
+            log::warn!("could not cache recording peaks: {e}");
         }
         let raw = self.base.with_extension("rec.wav");
         let m4a = self.base.with_extension("m4a");
-        let ok = std::process::Command::new("/usr/bin/afconvert")
+        let ok = !m4a.is_symlink() && std::process::Command::new("/usr/bin/afconvert")
             .args(["-f", "m4af", "-d", "aac", "-b", AAC_BITRATE])
             .arg(&raw)
             .arg(&m4a)
@@ -242,21 +244,28 @@ pub fn valid_id(id: &str) -> bool {
 
 /// Kept recordings for a meeting, sorted by the transcript offset they start at.
 pub fn recordings(meeting_id: &str) -> Vec<(u64, PathBuf)> {
-    if !valid_id(meeting_id) {
+    let root = crate::paths::audio_dir();
+    if !valid_id(meeting_id) || root.is_symlink() {
         return vec![];
     }
-    recordings_in(&crate::paths::audio_dir().join(meeting_id))
+    recordings_in(&root.join(meeting_id))
 }
 
 fn recordings_in(dir: &Path) -> Vec<(u64, PathBuf)> {
+    if dir.is_symlink() {
+        return Vec::new();
+    }
     let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("m4a") | Some("wav")))
-        .filter(|p| ![".rec.wav", ".mic.wav", ".sys.wav", ".remix.tmp.wav", ".remix.src.wav", ".remix.wav", ".peaks.tmp.wav"].iter().any(|x| p.to_string_lossy().ends_with(x)))
-        .filter_map(|p| p.file_stem()?.to_str()?.parse::<u64>().ok().map(|o| (o, p.clone())))
+        .filter_map(|p| {
+            let offset = p.file_stem()?.to_str()?.parse::<u64>().ok()?;
+            Some((offset, p))
+        })
         .collect();
     v.sort_by_key(|x| x.0);
     v
@@ -301,9 +310,14 @@ fn level(sum_sq: f64, n: usize) -> u8 {
     (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+fn save_peaks(path: &Path, peaks: &Peaks) -> Result<()> {
+    crate::paths::write_atomic(&path.with_extension("peaks.json"), &serde_json::to_string(peaks)?)
+}
+
 fn read_peaks_cache(path: &Path) -> Option<Peaks> {
-    let b = std::fs::read(path.with_extension("peaks.json")).ok()?;
-    serde_json::from_slice::<Peaks>(&b).ok().filter(|p| p.step_ms == PEAK_STEP_MS)
+    // A missing or corrupt cache can be reconstructed from the recording.
+    let text = crate::paths::read_optional(&path.with_extension("peaks.json")).ok()??;
+    serde_json::from_str::<Peaks>(&text).ok().filter(|p| p.step_ms == PEAK_STEP_MS)
 }
 
 /// Outline of the recording at `path`, cached next to it (`<offset>.peaks.json`). Recordings
@@ -314,7 +328,9 @@ pub fn peaks(path: &Path) -> Result<Peaks> {
         return Ok(p);
     }
     let p = decode_peaks(path, false)?;
-    let _ = std::fs::write(path.with_extension("peaks.json"), serde_json::to_vec(&p)?);
+    if let Err(e) = save_peaks(path, &p) {
+        log::warn!("could not cache recording peaks: {e}");
+    }
     Ok(p)
 }
 
@@ -395,7 +411,7 @@ pub fn remix_split_recording(path: &Path) -> Result<bool> {
         // recorder are 48 kHz and newer than it; mark them instead of mixing them twice.
         Some(mut p) if is_unmarked_mix(path) => {
             p.layout = LAYOUT_MIX.into();
-            std::fs::write(path.with_extension("peaks.json"), serde_json::to_vec(&p)?)?;
+            save_peaks(path, &p)?;
             return Ok(false);
         }
         _ => {}
@@ -447,7 +463,7 @@ pub fn remix_split_recording(path: &Path) -> Result<bool> {
     let _ = std::fs::remove_file(&mixed);
     result?;
     outline.layout = LAYOUT_MIX.into();
-    std::fs::write(path.with_extension("peaks.json"), serde_json::to_vec(&outline)?)?;
+    save_peaks(path, &outline)?;
     Ok(true)
 }
 
@@ -473,11 +489,22 @@ fn sample_rate(path: &Path) -> Option<u32> {
     line.split(',').find_map(|part| part.trim().strip_suffix(" Hz")?.trim().parse().ok())
 }
 
+fn meeting_dirs(root: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    // Retention must never descend through a link and delete unrelated files.
+    (!root.is_symlink())
+        .then(|| std::fs::read_dir(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
+}
+
 /// Bring every kept recording to the current layout (see `remix_split_recording`). Returns how
 /// many were converted.
 pub fn remix_all_split_recordings() -> usize {
     let mut n = 0;
-    for meeting in std::fs::read_dir(crate::paths::audio_dir()).into_iter().flatten().filter_map(|e| e.ok()) {
+    for meeting in meeting_dirs(&crate::paths::audio_dir()) {
         for (_, p) in recordings_in(&meeting.path()) {
             match remix_split_recording(&p) {
                 Ok(true) => n += 1,
@@ -491,8 +518,10 @@ pub fn remix_all_split_recordings() -> usize {
 
 pub fn delete_recordings(meeting_id: &str) -> Result<()> {
     anyhow::ensure!(valid_id(meeting_id), "invalid meeting id");
-    let dir = crate::paths::audio_dir().join(meeting_id);
-    if dir.exists() {
+    let root = crate::paths::audio_dir();
+    anyhow::ensure!(!root.is_symlink(), "audio directory is a symbolic link");
+    let dir = root.join(meeting_id);
+    if dir.try_exists()? {
         std::fs::remove_dir_all(&dir).context("deleting recordings")?;
     }
     Ok(())
@@ -505,7 +534,7 @@ pub fn enforce_retention(days: u32) -> usize {
     }
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(days as u64 * 86_400);
     let mut removed = 0;
-    for meeting in std::fs::read_dir(crate::paths::audio_dir()).into_iter().flatten().filter_map(|e| e.ok()) {
+    for meeting in meeting_dirs(&crate::paths::audio_dir()) {
         for f in std::fs::read_dir(meeting.path()).into_iter().flatten().filter_map(|e| e.ok()) {
             let old = f.metadata().and_then(|m| m.modified()).map(|t| t < cutoff).unwrap_or(false);
             if old && std::fs::remove_file(f.path()).is_ok() {
@@ -519,14 +548,28 @@ pub fn enforce_retention(days: u32) -> usize {
 
 /// Bytes used by kept recordings.
 pub fn usage_bytes() -> u64 {
-    std::fs::read_dir(crate::paths::audio_dir())
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
+    meeting_dirs(&crate::paths::audio_dir())
         .flat_map(|m| std::fs::read_dir(m.path()).into_iter().flatten().filter_map(|e| e.ok()))
         .filter_map(|f| f.metadata().ok())
         .map(|m| m.len())
         .sum()
+}
+
+#[test]
+fn recordings_skip_links_and_unfinished_files() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("abc");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("10.wav"), b"audio").unwrap();
+    std::fs::write(dir.join("20.rec.wav"), b"pending").unwrap();
+    symlink(dir.join("10.wav"), dir.join("30.wav")).unwrap();
+    let link = root.path().join("def");
+    symlink(&dir, &link).unwrap();
+    assert_eq!(meeting_dirs(root.path()).count(), 1);
+    assert!(recordings_in(&link).is_empty());
+    assert_eq!(recordings_in(&dir), vec![(10, dir.join("10.wav"))]);
+    assert!(AudioRecorder::create(&link.join("10")).is_err());
 }
 
 // The recorder encodes and decodes with macOS's afconvert.
