@@ -9,6 +9,7 @@
 //! - Installing twice changes nothing the second time (no write, no backup).
 //! - Uninstall removes only entries that point at a Milkrice binary, and skill folders that hold
 //!   Milkrice's own SKILL.md.
+use crate::paths::{read_optional, write_atomic};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -333,40 +334,30 @@ impl Log {
 // ------------------------------------------------------------------ files: backup, write, remove
 
 fn backup(env: &Env, file: &Path, log: &mut Log) -> Result<()> {
-    if !file.exists() || env.dry_run {
+    if env.dry_run || !file.try_exists()? {
         return Ok(());
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut dest = file.with_file_name(format!("{name}.milkrice-backup-{stamp}"));
     let mut i = 1;
-    while dest.exists() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut source = std::fs::File::open(file)?;
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&dest) {
+            Ok(mut backup) => {
+                std::io::copy(&mut source, &mut backup).with_context(|| format!("back up {}", file.display()))?;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", dest.display())),
+        }
         dest = file.with_file_name(format!("{name}.milkrice-backup-{stamp}-{i}"));
         i += 1;
     }
-    std::fs::copy(file, &dest).with_context(|| format!("back up {}", file.display()))?;
     log.did(format!("Backed up {} to {}", env.show(file), env.show(&dest)));
     Ok(())
 }
-
-/// Write via a temp file and rename, keeping the original file's permissions.
-fn write_atomic(file: &Path, text: &str) -> Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    let tmp = file.with_file_name(format!(
-        ".{}.milkrice-tmp",
-        file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
-    ));
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    if let Ok(meta) = std::fs::metadata(file) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    std::fs::rename(&tmp, file).with_context(|| format!("replace {}", file.display()))?;
-    Ok(())
-}
-
-// ------------------------------------------------------------------ JSON configs
 
 /// A JSON config with MCP servers under `keys` (e.g. ["mcpServers"] or ["mcp"]).
 struct JsonConfig<'a> {
@@ -375,11 +366,7 @@ struct JsonConfig<'a> {
 }
 
 fn read_json(file: &Path) -> Result<Option<Value>> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
-    };
+    let Some(text) = read_optional(file)? else { return Ok(None) };
     if text.trim().is_empty() {
         return Ok(Some(json!({})));
     }
@@ -491,11 +478,8 @@ fn codex_config(env: &Env) -> PathBuf {
 }
 
 fn read_toml(file: &Path) -> Result<Option<toml_edit::DocumentMut>> {
-    match std::fs::read_to_string(file) {
-        Ok(t) => Ok(Some(t.parse().map_err(|e| anyhow!("can't parse {}: {e}", file.display()))?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
-    }
+    let Some(text) = read_optional(file)? else { return Ok(None) };
+    Ok(Some(text.parse().map_err(|e| anyhow!("can't parse {}: {e}", file.display()))?))
 }
 
 fn codex_entry(doc: &toml_edit::DocumentMut, name: &str) -> Option<(String, Vec<String>)> {
@@ -657,21 +641,20 @@ fn is_our_skill(text: &str) -> bool {
     text.lines().take(4).any(|l| l.trim() == "name: milkrice")
 }
 
-fn read_owners(dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(dir.join(OWNERS_FILE))
-        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
-        .unwrap_or_default()
+fn read_owners(dir: &Path) -> Result<Vec<String>> {
+    let text = read_optional(&dir.join(OWNERS_FILE))?.unwrap_or_default();
+    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
 fn install_skill(env: &Env, dir: &Path, owner: Target, log: &mut Log) -> Result<()> {
     let file = dir.join("SKILL.md");
-    let current = std::fs::read_to_string(&file).ok();
+    let current = read_optional(&file)?;
     if let Some(t) = &current {
         if !is_our_skill(t) {
             bail!("{} exists and isn't Milkrice's skill; not overwriting it", env.show(&file));
         }
     }
-    let mut owners = read_owners(dir);
+    let mut owners = read_owners(dir)?;
     let new_owner = !owners.iter().any(|o| o == owner.id());
     if current.as_deref() == Some(SKILL_MD) && !new_owner {
         log.same(format!("Skill up to date at {}", env.show(&file)));
@@ -683,21 +666,21 @@ fn install_skill(env: &Env, dir: &Path, owner: Target, log: &mut Log) -> Result<
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     if current.as_deref() != Some(SKILL_MD) {
-        std::fs::write(&file, SKILL_MD).with_context(|| format!("write {}", file.display()))?;
+        write_atomic(&file, SKILL_MD)?;
         log.did(format!("{} the skill at {}", if current.is_some() { "Updated" } else { "Installed" }, env.show(&file)));
     } else {
         log.same(format!("Skill up to date at {}", env.show(&file)));
     }
     if new_owner {
         owners.push(owner.id().into());
-        std::fs::write(dir.join(OWNERS_FILE), owners.join("\n") + "\n")?;
+        write_atomic(&dir.join(OWNERS_FILE), &(owners.join("\n") + "\n"))?;
     }
     Ok(())
 }
 
 fn uninstall_skill(env: &Env, dir: &Path, owner: Target, log: &mut Log) -> Result<()> {
     let file = dir.join("SKILL.md");
-    let Ok(text) = std::fs::read_to_string(&file) else {
+    let Some(text) = read_optional(&file)? else {
         log.same(format!("No skill at {}", env.show(dir)));
         return Ok(());
     };
@@ -705,10 +688,10 @@ fn uninstall_skill(env: &Env, dir: &Path, owner: Target, log: &mut Log) -> Resul
         log.warn(format!("{} isn't Milkrice's skill; left it alone", env.show(&file)));
         return Ok(());
     }
-    let owners: Vec<String> = read_owners(dir).into_iter().filter(|o| o != owner.id()).collect();
+    let owners: Vec<String> = read_owners(dir)?.into_iter().filter(|o| o != owner.id()).collect();
     if !owners.is_empty() {
         if !env.dry_run {
-            std::fs::write(dir.join(OWNERS_FILE), owners.join("\n") + "\n")?;
+            write_atomic(&dir.join(OWNERS_FILE), &(owners.join("\n") + "\n"))?;
         }
         log.same(format!("Kept the skill at {} (still used by: {})", env.show(dir), owners.join(", ")));
         return Ok(());
@@ -1317,6 +1300,16 @@ mod tests {
         assert!(shared.is_file(), "OpenCode still uses it");
         uninstall(env, Target::Opencode).unwrap();
         assert!(!shared.exists());
+    }
+
+    #[test]
+    fn unreadable_ownership_never_removes_a_shared_skill() {
+        let s = sandbox();
+        let dir = s.env.home.join(".agents/skills/milkrice");
+        install_skill(&s.env, &dir, Target::Cursor, &mut Log::default()).unwrap();
+        std::fs::write(dir.join(OWNERS_FILE), [0xff]).unwrap();
+        assert!(uninstall_skill(&s.env, &dir, Target::Cursor, &mut Log::default()).is_err());
+        assert!(dir.join("SKILL.md").exists());
     }
 
     #[test]

@@ -1027,7 +1027,7 @@ pub fn export_markdown(state: State<AppState>, id: String, save: bool) -> R<Stri
         .collect();
     let name = format!("{} {}.md", m.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d"), safe.trim());
     let path = dir.join(name);
-    std::fs::write(&path, md).map_err(e)?;
+    milkrice_core::paths::write_atomic(&path, &md).map_err(e)?;
     Ok(path.to_string_lossy().to_string())
 }
 
