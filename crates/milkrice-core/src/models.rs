@@ -70,26 +70,33 @@ fn download_verified(
     f: &crate::catalog::ModelFile,
     dest: &Path,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(u64),
+    progress: impl FnMut(u64),
 ) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let mut resp = client.get(f.url).send().with_context(|| format!("connecting for {}", f.name))?;
+    let resp = client.get(f.url).send().with_context(|| format!("connecting for {}", f.name))?;
     if !resp.status().is_success() {
         bail!("{}: HTTP {}", f.name, resp.status());
     }
-    let part = dest.with_extension("part");
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
+    save_verified(resp, f, dest, cancel, progress)
+}
+
+fn save_verified(
+    mut resp: impl Read,
+    f: &catalog::ModelFile,
+    dest: &Path,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let parent = dest.parent().context("missing model directory")?;
+    fs::create_dir_all(parent)?;
+    let mut part = tempfile::NamedTempFile::new_in(parent)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, &mut part);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     let mut last = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(out);
-            let _ = fs::remove_file(&part);
             bail!("cancelled");
         }
         let n = match resp.read(&mut buf) {
@@ -101,6 +108,9 @@ fn download_verified(
         };
         if n == 0 {
             break;
+        }
+        if n as u64 > f.size - done {
+            bail!("{} exceeds its expected size", f.name);
         }
         out.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
@@ -114,12 +124,24 @@ fn download_verified(
     drop(out);
     let digest = format!("{:x}", hasher.finalize());
     if done != f.size || digest != f.sha256 {
-        let _ = fs::remove_file(&part);
         bail!("{} failed verification (got {done} bytes, sha256 {}…); the source may have changed", f.name, &digest[..12]);
     }
     progress(done);
-    fs::rename(&part, dest)?;
+    part.persist(dest)?;
     Ok(())
+}
+
+fn verified_on_disk(path: &Path, f: &catalog::ModelFile) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.len() != f.size => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()) == f.sha256)
 }
 
 /// Download every pinned file of a model into a staging folder, then move it into place.
@@ -134,12 +156,11 @@ fn download_files(spec: &ModelSpec, cancel: &AtomicBool, mut progress: impl FnMu
     }
     let models = paths::models_dir();
     let staging = models.join(format!(".{}.download", spec.local_name));
+    anyhow::ensure!(!staging.is_symlink(), "model staging folder is a symbolic link");
     fs::create_dir_all(&staging)?;
     for f in spec.files {
         let dest = staging.join(f.name);
-        // Resume across app restarts: keep files that already verified.
-        let have = fs::metadata(&dest).map(|m| m.len() == f.size).unwrap_or(false);
-        if !have {
+        if !verified_on_disk(&dest, f)? {
             let b = base;
             download_verified(&client, f, &dest, cancel, |d| progress(b + d, total))?;
         }
@@ -147,7 +168,9 @@ fn download_files(spec: &ModelSpec, cancel: &AtomicBool, mut progress: impl FnMu
         progress(base, total);
     }
     let dest = local_path(spec);
-    let _ = fs::remove_dir_all(&dest);
+    if dest.try_exists()? {
+        fs::remove_dir_all(&dest)?;
+    }
     fs::rename(&staging, &dest)?;
     Ok(())
 }
@@ -188,6 +211,25 @@ pub fn speaker_model_present() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_oversized_and_corrupt_downloads_without_replacing_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model");
+        let file = catalog::ModelFile {
+            name: "model", url: "", size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        let save = |data: &[u8]| save_verified(data, &file, &path, &AtomicBool::new(false), |_| {});
+        save(b"abc").unwrap();
+        assert!(verified_on_disk(&path, &file).unwrap());
+        assert!(save(b"abcd").unwrap_err().to_string().contains("exceeds"));
+        assert!(save(b"bad").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        std::fs::write(&path, b"bad").unwrap();
+        assert!(!verified_on_disk(&path, &file).unwrap());
+    }
 
     #[test]
     fn read_timeouts_are_recognised_as_a_stall() {
