@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    &id[..id.char_indices().nth(8).map_or(id.len(), |(i, _)| i)]
 }
 
 fn local(d: DateTime<Utc>) -> String {
@@ -93,17 +93,17 @@ pub fn list(store: &Store, query: Option<&str>, since: Option<DateTime<Utc>>, fo
         let v: Vec<Value> = ms
             .iter()
             .map(|m| {
-                let info = store.content_info(&m.id).ok().flatten().unwrap_or_default();
-                json!({
+                let info = store.content_info(&m.id)?.unwrap_or_default();
+                Ok(json!({
                     "id": short(&m.id), "title": m.title, "at": local(m.created_at), "minutes": m.duration_ms / 60_000,
                     "people": m.attendees.iter().filter(|a| !a.is_self).map(|a| &a.name).collect::<Vec<_>>(),
                     "has_notes": info.has_notes,
                     "has_ai_summary": info.has_enhanced,
                     "transcript_lines": info.segments,
                     "folders": m.folders.iter().map(fname).collect::<Vec<_>>(),
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         return Ok(serde_json::to_string(&v)?);
     }
     if ms.is_empty() {
@@ -332,14 +332,23 @@ pub enum Scope {
 fn snippet(text: &str, q: &str, width: usize) -> Option<String> {
     let lower = text.to_lowercase();
     let i = lower.find(q)?;
-    let mut a = i.saturating_sub(width / 2);
-    while !text.is_char_boundary(a) {
-        a -= 1;
+    // Lowercasing can change byte offsets (e.g. İ expands to two code points).
+    let (mut start, mut end) = (i, i + q.len());
+    if !text.is_ascii() {
+        let mut offset = 0;
+        for (pos, ch) in text.char_indices() {
+            if offset <= i {
+                start = pos;
+            }
+            offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if offset >= i + q.len() {
+                end = pos + ch.len_utf8();
+                break;
+            }
+        }
     }
-    let mut b = (i + q.len() + width / 2).min(text.len());
-    while !text.is_char_boundary(b) {
-        b += 1;
-    }
+    let a = text.floor_char_boundary(start.saturating_sub(width / 2));
+    let b = text.ceil_char_boundary(end.saturating_add(width / 2));
     let s = text[a..b].replace('\n', " ");
     Some(format!("{}{}{}", if a > 0 { "…" } else { "" }, s.trim(), if b < text.len() { "…" } else { "" }))
 }
@@ -349,29 +358,31 @@ pub fn search(store: &Store, query: &str, scope: Scope, limit: usize, as_json: b
     anyhow::ensure!(!q.trim().is_empty(), "empty query");
     let mut hits: Vec<(String, String, String, String, String)> = Vec::new(); // id, title, source, where, snippet
     for m in store.list_meetings(Some(query), 500)? {
-        let full = store.get_meeting(&m.id)?.unwrap_or_default();
+        if hits.len() >= limit {
+            break;
+        }
+        let Some(full) = store.get_meeting(&m.id)? else { continue };
         if matches!(scope, Scope::All | Scope::Notes) {
             if let Some(sn) = snippet(&full.notes, &q, 120) {
                 hits.push((m.id.clone(), m.title.clone(), "notes".into(), String::new(), sn));
             }
         }
-        if matches!(scope, Scope::All | Scope::Ai) {
+        if hits.len() < limit && matches!(scope, Scope::All | Scope::Ai) {
             if let Some(sn) = snippet(&full.enhanced, &q, 120) {
                 hits.push((m.id.clone(), m.title.clone(), "ai".into(), String::new(), sn));
             }
         }
-        if matches!(scope, Scope::All | Scope::Transcript) {
+        if hits.len() < limit && matches!(scope, Scope::All | Scope::Transcript) {
             for s in store.segments(&m.id)? {
+                if hits.len() >= limit {
+                    break;
+                }
                 if let Some(sn) = snippet(&s.text, &q, 140) {
                     hits.push((m.id.clone(), m.title.clone(), "transcript".into(), format!("{} {}{}", ts(s.start_ms), speaker_name(&s.speaker, &full.speakers), if s.speaker == "me" { " (user)" } else { "" }), sn));
                 }
             }
         }
-        if hits.len() >= limit * 3 {
-            break;
-        }
     }
-    hits.truncate(limit);
     if as_json {
         let v: Vec<Value> = hits.iter().map(|(id, t, src, w, sn)| json!({"id": short(id), "title": t, "source": src, "at": w, "snippet": sn})).collect();
         return Ok(serde_json::to_string(&v)?);
@@ -471,10 +482,24 @@ mod tests {
     }
 
     #[test]
+    fn search_handles_unicode_offsets_and_large_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.sqlite")).unwrap();
+        let id = "abcdefg会議";
+        let notes = format!("{}term{}", "İ".repeat(100), "é".repeat(100));
+        store.create_meeting(&Meeting { id: id.into(), notes, enhanced: "term".into(), ..Default::default() }).unwrap();
+        let result = search(&store, "term", Scope::All, usize::MAX, true).unwrap();
+        let hits: Vec<Value> = serde_json::from_str(&result).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["id"], "abcdefg会");
+        assert!(hits[0]["snippet"].as_str().unwrap().contains("term"));
+        assert_eq!(search(&store, "term", Scope::All, 1, true).unwrap(), json!([hits[0]]).to_string());
+    }
+
+    #[test]
     fn list_tags_what_each_meeting_holds() {
-        let dir = std::env::temp_dir().join(format!("milkrice-agent-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("t.sqlite")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.sqlite")).unwrap();
         let attendees = vec![
             Attendee { name: "Priya Shah".into(), email: None, is_self: false },
             Attendee { name: "Me Myself".into(), email: None, is_self: true },
@@ -509,6 +534,5 @@ mod tests {
         assert_eq!(list(&store, None, None, Some("finance TEAM"), 20, false).unwrap().lines().count(), 2);
         assert!(list(&store, None, None, Some("nope"), 20, false).is_err());
         assert_eq!(list(&store, Some("zzz"), None, None, 20, false).unwrap(), "no meetings");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

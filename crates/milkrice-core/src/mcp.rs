@@ -4,7 +4,7 @@ use crate::agent::{self, Scope};
 use crate::store::Store;
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 const PROTOCOL: &str = "2025-06-18";
 
@@ -148,8 +148,8 @@ fn handle(db: &mut LazyStore, req: &Value) -> Option<Value> {
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("");
-            let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match db.get().and_then(|store| call(store, name, &args)) {
+            let args = &req["params"]["arguments"];
+            match db.get().and_then(|store| call(store, name, args)) {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                 Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e}")}], "isError": true}),
             }
@@ -162,14 +162,30 @@ fn handle(db: &mut LazyStore, req: &Value) -> Option<Value> {
 
 /// Serve MCP on stdin/stdout until EOF.
 pub fn serve(db: &mut LazyStore) -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    serve_stream(db, std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+const MAX_REQUEST: usize = 1024 * 1024;
+
+fn serve_stream(db: &mut LazyStore, mut input: impl BufRead, mut out: impl Write) -> Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.by_ref().take(MAX_REQUEST as u64 + 1).read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.len() > MAX_REQUEST {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            writeln!(out, "{}", json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request exceeds 1 MiB"}}))?;
+            out.flush()?;
             continue;
         }
-        let resp = match serde_json::from_str::<Value>(&line) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let resp = match serde_json::from_slice::<Value>(&line) {
             Ok(Value::Array(batch)) => {
                 let r: Vec<Value> = batch.iter().filter_map(|m| handle(db, m)).collect();
                 if r.is_empty() { None } else { Some(Value::Array(r)) }
@@ -188,6 +204,18 @@ pub fn serve(db: &mut LazyStore) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_input_does_not_consume_the_next_request() {
+        let mut db = LazyStore::new("unused".into());
+        let input = format!("{}\n{{\"method\":\"ping\",\"id\":7}}\n", "x".repeat(MAX_REQUEST + 10));
+        let mut output = Vec::new();
+        serve_stream(&mut db, input.as_bytes(), &mut output).unwrap();
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output).into_iter().collect::<serde_json::Result<_>>().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["error"]["code"], -32600);
+        assert_eq!(replies[1]["id"], 7);
+    }
 
     #[test]
     fn initialize_and_tools() {
