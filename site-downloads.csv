@@ -67,6 +67,10 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-10,site,,,nav,/,,GB,windows,1
 2026-12-11,direct,,,nav,,,US,windows,1
 2026-12-13,direct,,,,,,FR,mac,1
+2026-12-13,direct,,,cta,,,BR,ios,1
 2026-12-13,direct,,,cta,,,CN,windows,1
 2026-12-13,direct,,,faq,,,DE,ios,1
+2026-12-13,direct,,,hero,,,US,ios,1
 2026-12-13,direct,,,nav,,,CN,windows,1
+2026-12-13,direct,,,nav,,,DE,ios,1
+2026-12-14,site,,,,/,,AR,mac,1
