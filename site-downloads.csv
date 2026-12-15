@@ -73,4 +73,17 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-13,direct,,,hero,,,US,ios,1
 2026-12-13,direct,,,nav,,,CN,windows,1
 2026-12-13,direct,,,nav,,,DE,ios,1
+2026-12-14,direct,,,cta,,,NL,android,1
+2026-12-14,direct,,,faq,,,NL,android,1
+2026-12-14,direct,,,hero,,,NL,android,1
+2026-12-14,direct,,,nav,,,NL,android,1
 2026-12-14,site,,,,/,,AR,mac,1
+2026-12-14,site,,,hero,/download,,NL,android,1
+2026-12-15,direct,,,cta,,,US,windows,3
+2026-12-15,direct,,,faq,,,US,windows,1
+2026-12-15,direct,,,hero,,,US,windows,1
+2026-12-15,direct,,,nav,,,US,windows,3
+2026-12-15,site,,,cta,/,,GB,windows,1
+2026-12-15,site,,,faq,/,,GB,windows,1
+2026-12-15,site,,,hero,/,,GB,windows,1
+2026-12-15,site,,,nav,/,,GB,windows,1
