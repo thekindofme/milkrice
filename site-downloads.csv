@@ -25,14 +25,9 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-02,direct,,,hero,,,UA,mac,1
 2026-12-02,direct,,,nav,,,BR,mac,1
 2026-12-04,direct,,,cta,,,HK,windows,1
-2026-12-05,direct,,,cta,,,NL,android,1
 2026-12-05,direct,,,faq,,,CZ,windows,1
-2026-12-05,direct,,,faq,,,NL,android,1
 2026-12-05,direct,,,hero,,,CZ,windows,1
-2026-12-05,direct,,,hero,,,NL,android,1
 2026-12-05,direct,,,nav,,,CZ,windows,1
-2026-12-05,direct,,,nav,,,NL,android,1
-2026-12-05,site,,,hero,/download,,NL,android,1
 2026-12-06,direct,,,cta,,,US,mac,1
 2026-12-06,direct,,,cta,,,US,windows,1
 2026-12-06,direct,,,faq,,,US,windows,1
@@ -90,3 +85,12 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-16,direct,,,nav,,,US,windows,1
 2026-12-17,direct,,,hero,,,SG,mac,1
 2026-12-17,direct,,,nav,,,SG,windows,1
+2026-12-18,direct,,,cta,,,JP,mac,1
+2026-12-19,direct,,,cta,,,BE,linux,1
+2026-12-19,direct,,,cta,,,US,mac,1
+2026-12-19,direct,,,faq,,,BE,linux,1
+2026-12-19,direct,,,faq,,,US,mac,1
+2026-12-19,direct,,,hero,,,BE,linux,3
+2026-12-19,direct,,,hero,,,US,mac,1
+2026-12-19,direct,,,nav,,,BE,linux,3
+2026-12-19,direct,,,nav,,,US,mac,1
