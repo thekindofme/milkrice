@@ -4,6 +4,13 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 
 ## Unreleased
 
+## 0.1.1 (2026-12-21)
+
+- Security: updated `cookie`, `curve25519-dalek`, the bundled SQLite, `serde_json` and `url` to clear seven RustSec advisories, and replaced yanked crates
+- Security: Obsidian export only writes inside the chosen vault; settings, exports, notes and recordings refuse to write through a planted symbolic link, and a settings or note file that can't be read is reported instead of being overwritten
+- Security: calendar meeting links must be HTTPS with no embedded password; calendar feeds are capped at 32 MiB; model downloads are checked for size while downloading and re-checked when a download resumes; requests to the MCP server and CLI are capped at 1 MiB; the app window has fewer permissions, and the UI can only change a meeting's title, folder, notes and speaker names
+- Fix: connecting an agent replaced a config file that was a link (for example into a dotfiles folder) with a plain copy; it now edits the file the link points to
+- Folder suggestions are much faster on large libraries
 - Fix: after hiding a meeting, an invisible Undo button stayed at the top of the window and could unhide it again; "Hide just this one" now keeps working when that occurrence is moved; "Hide every…" is offered on an occurrence edited on its own; Undo brings back a "meeting is starting" nudge the hide dismissed; Settings › Calendar always lists what is hidden
 - Fix: note titles no longer lose focus when Return commits a Japanese, Chinese or Korean candidate; pasting several lines keeps the caret where the paste ends; titles size correctly when the sidebar or chat pane changes the width; titles holding line breaks show on one line
 - Fix: one-off all-day events from iCal feeds showed on the previous day west of UTC (they were placed at UTC midnight, recurring ones at local midnight); moved occurrences of all-day series now replace the original; two invitations to single occurrences of the same series no longer show one twice and drop the other
