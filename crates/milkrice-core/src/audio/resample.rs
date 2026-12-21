@@ -9,6 +9,7 @@ use rubato::{FftFixedIn, Resampler};
 pub const BLOCK: usize = (SAMPLE_RATE as usize) / 10;
 
 /// Average interleaved `channels`-wide frames into mono, appending to `out`.
+#[cfg(any(test, target_os = "macos"))]
 pub fn downmix_interleaved(data: &[f32], channels: usize, out: &mut Vec<f32>) {
     if channels <= 1 {
         out.extend_from_slice(data);
@@ -19,6 +20,7 @@ pub fn downmix_interleaved(data: &[f32], channels: usize, out: &mut Vec<f32>) {
 }
 
 /// Average planar channels (equal length) into mono, appending to `out`.
+#[cfg(any(test, target_os = "macos"))]
 pub fn downmix_planar(planes: &[&[f32]], out: &mut Vec<f32>) {
     let Some(len) = planes.iter().map(|p| p.len()).min() else { return };
     if planes.len() == 1 {
@@ -64,24 +66,27 @@ impl Stream {
             return;
         };
         self.in_buf.extend_from_slice(mono);
+        let mut consumed = 0;
         loop {
             let need = r.input_frames_next();
-            if self.in_buf.len() < need {
+            if self.in_buf.len() - consumed < need {
                 break;
             }
-            let input = [&self.in_buf[..need]];
+            let input = [&self.in_buf[consumed..consumed + need]];
             match r.process_into_buffer(&input, &mut self.out_chunk, None) {
                 Ok((_, produced)) => out.extend_from_slice(&self.out_chunk[0][..produced]),
                 Err(e) => log::error!("resample error: {e}"),
             }
-            self.in_buf.drain(..need);
+            consumed += need;
         }
+        self.in_buf.drain(..consumed);
     }
 }
 
 /// Streaming mono resampler to 16 kHz that emits fixed-size blocks, plus (`hires`, while a
 /// recording is kept) a 48 kHz copy for the audio file.
 pub struct Mono16k {
+    #[cfg(target_os = "macos")]
     rate: u32,
     asr: Stream,
     pending: Vec<f32>,
@@ -100,6 +105,7 @@ impl Mono16k {
         }
         let hires = if hires { Some((Stream::new(input_rate, RECORD_RATE)?, Vec::new())) } else { None };
         Ok(Self {
+            #[cfg(target_os = "macos")]
             rate: input_rate,
             asr: Stream::new(input_rate, SAMPLE_RATE)?,
             pending: Vec::with_capacity(BLOCK * 2),
@@ -107,6 +113,7 @@ impl Mono16k {
         })
     }
 
+    #[cfg(target_os = "macos")]
     pub fn input_rate(&self) -> u32 {
         self.rate
     }

@@ -104,6 +104,37 @@ pub fn db_path() -> PathBuf {
     data_dir().join("milkrice.sqlite")
 }
 
+/// Only a missing file means there is no previous content to preserve.
+pub(crate) fn read_optional(path: &Path) -> anyhow::Result<Option<String>> {
+    use anyhow::Context;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
+    std::fs::read_to_string(path).map(Some).with_context(|| format!("read {}", path.display()))
+}
+
+/// Stage sensitive text privately beside its destination so replacement is atomic.
+pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    let dir = path.parent().context("missing parent folder")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(text.as_bytes())?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+            tmp.as_file().set_permissions(meta.permissions())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
+    tmp.persist(path).with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +143,22 @@ mod tests {
         let d = std::env::temp_dir().join(format!("milkrice-paths-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn writes_do_not_follow_planted_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let target = dir.path().join("other");
+        std::fs::write(&target, "private").unwrap();
+        symlink(&target, dir.path().join(".config.milkrice-tmp")).unwrap();
+        write_atomic(&path, "new").unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+        assert!(write_atomic(&link, "bad").is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "private");
     }
 
     #[test]
