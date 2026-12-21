@@ -4,6 +4,7 @@
 //! user adds above or below in Obsidian survives every re-export.
 use crate::llm::speaker_name;
 use crate::store::Meeting;
+use crate::paths::{read_optional, write_atomic};
 use crate::types::Segment;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -78,10 +79,10 @@ fn sanitize(s: &str) -> String {
 }
 
 fn yaml_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    // JSON strings are valid YAML scalars, including escaped line breaks and controls.
+    serde_json::Value::String(s.to_owned()).to_string()
 }
 
-/// Where a meeting's note lives: <root>/<folder>/<YYYY-MM-DD> <title>.md
 fn note_path(opts: &ExportOptions, m: &Meeting) -> PathBuf {
     let local = m.created_at.with_timezone(&chrono::Local);
     Path::new(&opts.root).join(&opts.folder).join(format!("{} {}.md", local.format("%Y-%m-%d"), sanitize(&m.title)))
@@ -91,12 +92,11 @@ fn link(name: &str, on: bool) -> String {
     if on { format!("[[{}]]", sanitize(name)) } else { name.to_string() }
 }
 
-/// The Milkrice-owned block (front matter is handled separately).
 fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> String {
-    let mut o = String::new();
+    let mut o = format!("{START}\n");
     let local = m.created_at.with_timezone(&chrono::Local);
     let people: Vec<String> = m.attendees.iter().filter(|a| !a.is_self).map(|a| link(&a.name, opts.link_people)).collect();
-    let _ = writeln!(o, "{START}");
+
     let _ = writeln!(o, "# {}\n", if m.title.trim().is_empty() { "Untitled meeting" } else { m.title.trim() });
     let date = if opts.link_daily_note { format!("[[{}]]", local.format("%Y-%m-%d")) } else { local.format("%Y-%m-%d").to_string() };
     let mut meta = format!("{date} · {}", local.format("%H:%M"));
@@ -134,6 +134,10 @@ fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> String {
         }
         o.push('\n');
     }
+    // A pasted note or transcript must not terminate the managed block.
+    if o.contains(END) {
+        o = o.replace(END, "&lt;!-- milkrice:end -->");
+    }
     let _ = writeln!(o, "{END}");
     o
 }
@@ -161,7 +165,7 @@ fn render_front_matter(m: &Meeting, opts: &ExportOptions) -> String {
     if let Some(u) = &m.meeting_url {
         let _ = writeln!(f, "call_link: {}", yaml_str(u));
     }
-    let _ = writeln!(f, "milkrice_id: {}", m.id);
+    let _ = writeln!(f, "milkrice_id: {}", yaml_str(&m.id));
     f.push_str("---\n");
     f
 }
@@ -205,30 +209,52 @@ fn after_front_matter(note: &str) -> Option<&str> {
     })
 }
 
+fn previous_note(root: &Path, path: &Path, id: &str) -> Result<Option<String>> {
+    if !path.starts_with(root) || path.extension().is_none_or(|ext| ext != "md") || !path.try_exists()? {
+        return Ok(None);
+    }
+    if !path.canonicalize()?.starts_with(root.canonicalize()?) {
+        return Ok(None);
+    }
+    let Some(note) = read_optional(path)? else { return Ok(None) };
+    let Some(body) = after_front_matter(&note) else { return Ok(None) };
+    let front = &note[..note.len() - body.len()];
+    let owned = front.lines().any(|line| {
+        let value = line.strip_prefix("milkrice_id: ").or_else(|| line.strip_prefix("margin_id: "));
+        value.is_some_and(|v| v == id || v == yaml_str(id))
+    });
+    Ok(owned.then_some(note))
+}
+
 /// Write (or update) a meeting's note. `previous` is the path written last time, so a renamed
 /// meeting moves its file instead of leaving a duplicate. Returns the path written.
 pub fn export(m: &Meeting, segs: &[Segment], opts: &ExportOptions, previous: Option<&Path>) -> Result<PathBuf> {
     anyhow::ensure!(!opts.root.trim().is_empty(), "no Obsidian vault or folder chosen");
-    anyhow::ensure!(Path::new(&opts.root).is_dir(), "folder not found: {}", opts.root);
-    let path = note_path(opts, m);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).context("creating meetings folder")?;
+    let root = Path::new(&opts.root);
+    anyhow::ensure!(root.is_dir(), "folder not found: {}", opts.root);
+    let mut dir = root.to_path_buf();
+    for part in Path::new(&opts.folder).components() {
+        use std::path::Component;
+        match part {
+            Component::Normal(name) => dir.push(name),
+            Component::CurDir => continue,
+            _ => anyhow::bail!("meetings folder must be inside the vault"),
+        }
+        anyhow::ensure!(!dir.is_symlink(), "meetings folder cannot contain symbolic links");
     }
-    let mut existing = std::fs::read_to_string(&path).ok();
-    if let Some(prev) = previous.filter(|p| *p != path && p.is_file()) {
-        if existing.is_none() {
-            existing = std::fs::read_to_string(prev).ok();
-            // If the old note can't be moved it stays behind as a duplicate of the one written below.
-            if let Err(e) = std::fs::rename(prev, &path) {
-                log::warn!("could not move {} to {}: {e}", prev.display(), path.display());
-            }
+
+    let path = note_path(opts, m);
+    let mut existing = read_optional(&path)?;
+    // Changing vaults must never move or delete a note in the old vault.
+    if let Some(prev) = previous.filter(|p| *p != path && existing.is_none()) {
+        if let Some(note) = previous_note(root, prev, &m.id)? {
+            std::fs::create_dir_all(&dir).context("creating meetings folder")?;
+            std::fs::rename(prev, &path).context("moving previous note")?;
+            existing = Some(note);
         }
     }
     let content = merge(existing.as_deref().unwrap_or(""), &render_front_matter(m, opts), &render_block(m, segs, opts));
-    // Atomic replace so Obsidian never sees a half-written file.
-    let tmp = path.with_extension("md.milkrice-tmp");
-    std::fs::write(&tmp, &content)?;
-    std::fs::rename(&tmp, &path)?;
+    write_atomic(&path, &content)?;
     Ok(path)
 }
 
@@ -253,6 +279,48 @@ mod tests {
     }
 
     #[test]
+    fn exports_stay_in_the_vault_and_preserve_unreadable_files() {
+        let base = tempfile::tempdir().unwrap();
+        let vault = base.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        std::os::unix::fs::symlink(base.path(), vault.join("link")).unwrap();
+        let m = meeting();
+        let mut opts = ExportOptions { root: vault.to_string_lossy().into(), ..Default::default() };
+        for folder in ["../escape", "link/escape", base.path().to_str().unwrap()] {
+            opts.folder = folder.into();
+            assert!(export(&m, &[], &opts, None).is_err());
+        }
+        assert!(!base.path().join("escape").exists());
+        opts.folder = "Notes/Meetings".into();
+        let outside = base.path().join("private.md");
+        std::fs::write(&outside, "private").unwrap();
+        let path = export(&m, &[], &opts, Some(&outside)).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "private");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
+        let other = vault.join("unrelated.md");
+        std::fs::write(&other, "private").unwrap();
+        let renamed = Meeting { title: "Renamed".into(), ..meeting() };
+        export(&renamed, &[], &opts, Some(&other)).unwrap();
+        assert!(other.exists());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(export(&m, &[], &opts, None).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn embedded_delimiters_do_not_split_metadata_or_duplicate_notes() {
+        let mut m = meeting();
+        m.title = "Review\n---\nother: value".into();
+        m.notes = format!("before {END} after");
+        let opts = ExportOptions::default();
+        let front = render_front_matter(&m, &opts);
+        assert_eq!(front.lines().filter(|line| *line == "---").count(), 2);
+        let block = render_block(&m, &[], &opts);
+        let note = merge("", &front, &block);
+        assert_eq!(merge(&note, &front, &block), note);
+    }
+
+    #[test]
     fn legacy_margin_block_is_replaced_in_place() {
         let old = format!("---\nmargin_id: abc\n---\nmine above\n{LEGACY_START}\nold stuff\n{LEGACY_END}\nmine below\n");
         let out = merge(&old, "---\nmilkrice_id: abc\n---\n", &format!("{START}\nnew\n{END}\n"));
@@ -262,9 +330,8 @@ mod tests {
 
     #[test]
     fn writes_and_preserves_user_text() {
-        let dir = std::env::temp_dir().join(format!("milkrice-obs-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let opts = ExportOptions { root: dir.to_string_lossy().into(), ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let opts = ExportOptions { root: dir.path().to_string_lossy().into(), ..Default::default() };
         let mut m = meeting();
         let segs = vec![Segment { id: 1, start_ms: 0, end_ms: 1000, source: AudioSource::System, speaker: "s1".into(), text: "Hello".into() }];
         m.speakers.insert("s1".into(), "Priya Shah".into());
@@ -274,19 +341,16 @@ mod tests {
         assert!(text.starts_with("---\ntitle: \"Beta launch: sync\""));
         assert!(text.contains("[[Priya Shah]]"));
         assert!(text.contains("> [!quote]- Transcript"));
-        // User adds their own notes outside the block; re-export keeps them.
         std::fs::write(&p, format!("{text}\n## Follow-ups\n- call Priya\n")).unwrap();
         m.enhanced = "### Decisions\n- Ship Monday".into();
         let p2 = export(&m, &segs, &opts, Some(&p)).unwrap();
         let t2 = std::fs::read_to_string(&p2).unwrap();
         assert!(t2.contains("Ship Monday") && !t2.contains("Ship Friday"));
         assert!(t2.contains("## Follow-ups\n- call Priya"));
-        // Renaming the meeting moves the file and keeps the user's text.
         m.title = "Beta launch retro".into();
         let p3 = export(&m, &segs, &opts, Some(&p2)).unwrap();
         assert!(!p2.exists() && p3.exists());
         assert!(std::fs::read_to_string(&p3).unwrap().contains("call Priya"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -338,7 +402,6 @@ mod edge_tests {
         assert!(b.contains("_No notes taken._"));
         assert!(!b.contains("## Transcript"), "no transcript section without segments");
         assert!(!b.contains("## Summary"));
-        // Segments with only whitespace don't produce lines either.
         let b = render_block(&m, &[seg("s1", 0, "  ")], &ExportOptions::default());
         assert!(!b.contains("**00:00"));
     }
@@ -349,7 +412,6 @@ mod edge_tests {
         let segs = vec![seg("s1", 2 * 3_600_000 + 5_000, "first line\nsecond line"), seg("me", 2 * 3_600_000 + 9_000, "ok")];
         let b = render_block(&m, &segs, &ExportOptions::default());
         assert!(b.contains("**120:05 Speaker 1:**"), "{b}");
-        // Every transcript line must stay inside the collapsed "> " callout.
         let transcript: Vec<&str> = b.lines().skip_while(|l| !l.starts_with("## Transcript")).skip(1).take_while(|l| !l.is_empty()).collect();
         assert!(transcript.iter().all(|l| l.starts_with('>')), "{transcript:#?}");
         assert!(b.contains("second line"));
@@ -357,33 +419,27 @@ mod edge_tests {
 
     #[test]
     fn merge_handles_crlf_notes_without_duplicating_front_matter() {
-        // A note edited on another device or by a sync tool may come back with CRLF endings.
         let existing = format!("---\r\nmilkrice_id: abc\r\ntitle: \"Old\"\r\n---\r\n{START}\r\nold\r\n{END}\r\nmine\r\n");
         let out = merge(&existing, "---\nmilkrice_id: abc\n---\n", &format!("{START}\nnew\n{END}\n"));
         assert_eq!(out.matches("milkrice_id").count(), 1, "{out}");
         assert!(out.contains("new") && !out.contains("\nold") && out.contains("mine"), "{out}");
-        // The user's text keeps its CRLF endings, and Milkrice's parts match them.
         assert!(out.ends_with("\r\nmine\r\n"), "{out:?}");
         assert!(!out.replace("\r\n", "").contains('\n'), "bare LF in {out:?}");
-        // Merging again is stable.
         assert_eq!(merge(&out, "---\nmilkrice_id: abc\n---\n", &format!("{START}\nnew\n{END}\n")), out);
     }
 
     #[test]
-    fn merge_keeps_a_crlf_note_without_a_block_in_crlf() {
-        let out = merge("my own text\r\nsecond line\r\n", "---\nmilkrice_id: a\n---\n", &format!("{START}\nB\n{END}\n"));
-        assert!(out.contains("my own text\r\nsecond line\r\n"), "{out:?}");
-        assert!(!out.replace("\r\n", "").contains('\n'), "bare LF in {out:?}");
-    }
-
-    #[test]
-    fn merge_into_note_without_block_keeps_user_text_once() {
-        let out = merge("my own text\n", "---\nmilkrice_id: a\n---\n", &format!("{START}\nB\n{END}\n"));
-        assert_eq!(out.matches("my own text").count(), 1);
-        assert!(out.starts_with("---\nmilkrice_id: a\n---\n"));
-        // Merging the result again is stable.
-        let again = merge(&out, "---\nmilkrice_id: a\n---\n", &format!("{START}\nB\n{END}\n"));
-        assert_eq!(again.matches("my own text").count(), 1);
-        assert_eq!(again.matches(START).count(), 1);
+    fn merge_into_note_without_block_preserves_text_and_line_endings() {
+        let front = "---\nmilkrice_id: a\n---\n";
+        let block = format!("{START}\nB\n{END}\n");
+        for nl in ["\n", "\r\n"] {
+            let text = format!("my own text{nl}second line{nl}");
+            let out = merge(&text, front, &block);
+            assert!(out.starts_with(&front.replace('\n', nl)));
+            assert_eq!(out.matches(&text).count(), 1);
+            assert_eq!(out.matches(START).count(), 1);
+            assert!(!out.replace(nl, "").contains('\n'));
+            assert_eq!(merge(&out, front, &block), out);
+        }
     }
 }

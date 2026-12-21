@@ -6,7 +6,8 @@ Rebuild every asset (run from this folder):
 
 ```bash
 python3 build_assets.py artwork.png   # writes out/final/
-cargo tauri icon out/final/icon-1024.png -o ../../src-tauri/icons
+cargo tauri icon out/final/icon-1024.png -o out/generated
+cp out/generated/{32x32.png,128x128.png,128x128@2x.png,icon.icns,icon.png} ../../src-tauri/icons/
 ```
 
 - `icon-1024.png`: masked to the macOS icon grid (824 px body, 185 px radius) with a soft shadow.

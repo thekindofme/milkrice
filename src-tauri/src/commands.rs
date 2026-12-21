@@ -600,12 +600,8 @@ pub fn create_meeting(state: State<AppState>, title: Option<String>) -> R<Meetin
 }
 
 #[tauri::command]
-pub fn update_meeting(app: AppHandle, state: State<AppState>, id: String, field: String, value: String) -> R<()> {
-    state.store.set_field(&id, &field, &value).map_err(e)?;
-    if field == "enhanced" {
-        // Mark the AI notes as edited by the user (export/agents label them; Regenerate asks first).
-        state.store.set_field(&id, "enhanced_edited", "1").map_err(e)?;
-    }
+pub fn update_meeting(app: AppHandle, state: State<AppState>, id: String, field: milkrice_core::store::MeetingEdit, value: String) -> R<()> {
+    state.store.edit_meeting(&id, field, &value).map_err(e)?;
     crate::export::schedule(&app, &id);
     Ok(())
 }
@@ -1027,7 +1023,7 @@ pub fn export_markdown(state: State<AppState>, id: String, save: bool) -> R<Stri
         .collect();
     let name = format!("{} {}.md", m.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d"), safe.trim());
     let path = dir.join(name);
-    std::fs::write(&path, md).map_err(e)?;
+    milkrice_core::paths::write_atomic(&path, &md).map_err(e)?;
     Ok(path.to_string_lossy().to_string())
 }
 

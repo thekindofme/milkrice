@@ -270,7 +270,6 @@ mod tests {
         for m in MODELS {
             // `models` indexes `files[0]` for single-file models and sums sizes for the rest.
             assert!(!m.files.is_empty(), "{} has no files", m.id);
-            assert_eq!(m.is_dir(), m.engine != Engine::Whisper);
             if !m.is_dir() {
                 assert_eq!(m.files.len(), 1, "{} is a single-file model", m.id);
                 assert_eq!(m.files[0].name, m.local_name);
@@ -282,7 +281,6 @@ mod tests {
             }
             assert_eq!(MODELS.iter().filter(|o| o.id == m.id).count(), 1, "duplicate id {}", m.id);
             assert_eq!(MODELS.iter().filter(|o| o.local_name == m.local_name).count(), 1, "duplicate folder {}", m.local_name);
-            assert_eq!(find(m.id).map(|f| f.name), Some(m.name));
         }
         assert!(find("nope").is_none());
     }

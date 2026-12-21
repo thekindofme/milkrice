@@ -119,16 +119,25 @@ fn find_bin(name: &str) -> Option<PathBuf> {
     which::which_in(name, Some(shell_path()), std::env::temp_dir()).ok()
 }
 
-fn scratch_dir() -> PathBuf {
-    let d = std::env::temp_dir().join("milkrice-llm");
-    let _ = std::fs::create_dir_all(&d);
-    d
+fn read_pipe(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        // The receiver is gone when the process timed out.
+        let _ = tx.send(pipe.read_to_string(&mut text).map(|_| text));
+    });
+    rx
 }
 
 /// Run a command with stdin, a timeout and a clean working dir.
 fn run(mut cmd: Command, stdin: &str, timeout: Duration) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = tempfile::Builder::new()
+        .prefix("milkrice-llm-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     cmd.env("PATH", shell_path())
-        .current_dir(scratch_dir())
+        .current_dir(scratch.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -137,26 +146,19 @@ fn run(mut cmd: Command, stdin: &str, timeout: Duration) -> Result<String> {
         let mut si = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let input = stdin.to_string();
         std::thread::spawn(move || {
+            // A CLI can exit before consuming stdin. Its exit status reports the failure.
             let _ = si.write_all(input.as_bytes());
         });
     }
-    let mut so = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    let mut se = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = so.read_to_string(&mut s);
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = se.read_to_string(&mut s);
-        s
-    });
+    let stdout = read_pipe(child.stdout.take().context("no stdout")?);
+    let stderr = read_pipe(child.stderr.take().context("no stderr")?);
     let Some(status) = wait_or_kill(&mut child, timeout)? else {
         bail!("AI request timed out after {}s", timeout.as_secs());
     };
-    let out = out_t.join().unwrap_or_default();
-    let err = err_t.join().unwrap_or_default();
+    // A descendant can inherit either pipe and outlive the CLI.
+    let drain = Duration::from_secs(2);
+    let out = stdout.recv_timeout(drain).context("waiting for AI output")??;
+    let err = stderr.recv_timeout(drain).context("waiting for AI diagnostics")??;
     if !status.success() {
         let msg = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
         bail!("AI CLI failed ({status}): {}", if msg.is_empty() { out.trim().to_string() } else { msg });
@@ -255,8 +257,17 @@ pub fn detect() -> Vec<ProviderInfo> {
     v
 }
 
+// Never forward a transcript to a system proxy or a redirect target.
+fn ollama_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
 fn ollama_probe() -> (bool, Option<String>) {
-    let client = match reqwest::blocking::Client::builder().timeout(Duration::from_millis(800)).build() {
+    let client = match ollama_client(Duration::from_millis(800)) {
         Ok(c) => c,
         Err(_) => return (false, None),
     };
@@ -328,23 +339,19 @@ pub fn complete(provider: Provider, model: &str, system: &str, prompt: &str) -> 
         }
         Provider::Codex => {
             let bin = find_bin("codex").ok_or_else(|| anyhow!("Codex CLI not found"))?;
-            let out_file = scratch_dir().join(format!("codex-{}.txt", uuid::Uuid::new_v4()));
+            let out_file = tempfile::NamedTempFile::new()?;
             let m = if model.is_empty() { codex_default_model() } else { model.to_string() };
             let mut c = Command::new(bin);
             c.args(["exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-m", &m])
                 .args(["-c", "model_reasoning_effort=low", "-c", "notify=[]", "--color", "never", "-o"])
-                .arg(&out_file)
+                .arg(out_file.path())
                 .arg("-");
             let full = format!("{system}\n\n---\n\n{prompt}\n\nRespond with only the requested output. Do not run commands or read files.");
-            let res = run(c, &full, timeout);
-            let text = std::fs::read_to_string(&out_file);
-            // Remove it on failure or timeout too: it can hold part of the notes.
-            let _ = std::fs::remove_file(&out_file);
-            res?;
-            text.context("Codex finished without writing its answer")?
+            run(c, &full, timeout)?;
+            std::fs::read_to_string(out_file.path()).context("Codex finished without writing its answer")?
         }
         Provider::Ollama => {
-            let client = reqwest::blocking::Client::builder().timeout(timeout).build()?;
+            let client = ollama_client(timeout)?;
             let m = if model.is_empty() { ollama_probe().1.ok_or_else(|| anyhow!("Ollama has no local model. Pull one (for example `ollama pull llama3.2`) or choose another AI in Settings."))? } else { model.into() };
             let body = serde_json::json!({
                 "model": m, "stream": false, "system": system, "prompt": prompt,
@@ -603,6 +610,32 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
         assert_eq!(login_shell_output("/bin/sh", "printf hi", Duration::from_secs(10)).as_deref(), Some("hi"));
         assert_eq!(login_shell_output("/nonexistent/shell", "printf hi", Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn ai_commands_have_private_ephemeral_working_directories() {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "ls -ld . | cut -c1-10; pwd"]);
+        let result = run(c, "", Duration::from_secs(5)).unwrap();
+        let (mode, path) = result.trim().split_once('\n').unwrap();
+        assert_eq!(mode, "drwx------");
+        assert!(!std::path::Path::new(path).exists());
+    }
+
+    #[test]
+    fn local_ollama_does_not_follow_post_redirects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let response = ollama_client(Duration::from_secs(3)).unwrap().post(url).send().unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status(), 307);
     }
 
     #[test]

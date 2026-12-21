@@ -1,4 +1,3 @@
-// Milkrice UI — vanilla JS, no build step.
 "use strict";
 
 const T = window.__TAURI__;
@@ -1085,7 +1084,7 @@ function bindNote(v) {
   title.oninput = () => {
     if (/[\r\n]/.test(title.value)) title.value = oneLine(title.value);
     fitTitle(title);
-    clearTimeout(title._t); title._t = setTimeout(() => invoke("update_meeting", { id: m.id, field: "title", value: title.value }).then(loadMeetings), 400); m.title = title.value; };
+    clearTimeout(title._t); title._t = setTimeout(() => invoke("update_meeting", { id: m.id, field: "title", value: title.value }).then(loadMeetings).catch(fail), 400); m.title = title.value; };
   const ed = $("#notesEditor");
   if (ed) ed.oninput = () => {
     autoGrow(ed);
@@ -1095,7 +1094,7 @@ function bindNote(v) {
   };
   v.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => { S.tab = b.dataset.tab; render(); if (S.tab === "ask") setTimeout(() => $("#askInput")?.focus(), 0); }));
   const tsel = $("#tplSelect");
-  if (tsel) tsel.onchange = (e) => { m.template = e.target.value; invoke("update_meeting", { id: m.id, field: "template", value: e.target.value }); };
+  if (tsel) tsel.onchange = (e) => { m.template = e.target.value; invoke("update_meeting", { id: m.id, field: "template", value: e.target.value }).catch(fail); };
   const tm = $("#toggleMine");
   if (tm) tm.onclick = () => { S.showMine = !S.showMine; render(); };
   const rg = $("#regen");
@@ -1143,7 +1142,7 @@ function bindNote(v) {
   const cp = $("#copyMd");
   if (cp) cp.onclick = async () => { await navigator.clipboard.writeText(`# ${m.title || "Meeting notes"}\n\n${m.enhanced.trim()}\n`); toast("Notes copied (transcript not included)"); };
   const jl = $("#joinLink");
-  if (jl) jl.onclick = (e) => { e.preventDefault(); T.opener?.openUrl(m.meeting_url).catch(() => window.open(m.meeting_url)); };
+  if (jl) jl.onclick = (e) => { e.preventDefault(); T.opener?.openUrl(m.meeting_url).catch(fail); };
   $("#moreBtn").onclick = moreMenu;
   v.querySelectorAll("[data-q]").forEach((b) => (b.onclick = () => askQuestion(b.dataset.q)));
 }
@@ -1659,7 +1658,7 @@ async function loadCalendarSources() {
         <p class="hint">Your email lets Milkrice skip meetings you've declined. The address is stored only on this Mac.</p>
         <p><b>Or, no new access at all:</b> add your Google account in <a href="#" data-open="x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension">System Settings → Internet Accounts</a> with Calendars on. Milkrice then sees it through the Calendar permission it already has.</p>
       </div></details>`;
-  box.querySelectorAll("[data-open]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); T.opener?.openUrl(a.dataset.open).catch(() => window.open(a.dataset.open)); }));
+  box.querySelectorAll("[data-open]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); T.opener?.openUrl(a.dataset.open).catch(fail); }));
   box.querySelectorAll("[data-feed-rm]").forEach((b) => (b.onclick = async () => { await invoke("remove_calendar_feed", { id: b.dataset.feedRm }).catch(fail); S.settings = await invoke("get_settings"); loadCalendarSources(); setTimeout(loadEvents, 1500); }));
   const add = $("#feedAdd");
   if (add) add.onclick = async () => {

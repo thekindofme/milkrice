@@ -281,12 +281,13 @@ fn start_locked(app: &AppHandle, meeting_id: &str, event_end: Option<DateTime<Ut
     let clusterer: Option<SpeakerClusterer> = state.voiceprints.lock().get(meeting_id).cloned();
     // Without this meeting's voice prints (e.g. after a restart) new speakers must not reuse
     // existing labels like s1, or they'd inherit someone else's name.
+    let segments = state.store.segments(meeting_id)?;
     let speaker_base = if clusterer.is_some() {
         0
     } else {
-        state.store.segments(meeting_id)?.iter().filter_map(|s| s.speaker.strip_prefix('s')?.parse::<usize>().ok()).max().unwrap_or(0)
+        segments.iter().filter_map(|s| s.speaker.strip_prefix('s')?.parse::<usize>().ok()).max().unwrap_or(0)
     };
-    let offset_ms = state.store.segments(meeting_id)?.last().map(|s| s.end_ms + 1000).unwrap_or(0).max(meeting.duration_ms);
+    let offset_ms = segments.last().map(|s| s.end_ms.saturating_add(1000)).unwrap_or(0).max(meeting.duration_ms);
     let last_speech = Arc::new(Mutex::new(Instant::now()));
     let sink = Arc::new(Sink { app: app.clone(), meeting_id: meeting_id.to_string(), last_speech: last_speech.clone() });
     let cfg = SessionConfig {
@@ -591,7 +592,7 @@ pub fn selftest(app: AppHandle, dir: std::path::PathBuf) {
                 Ok(r)
             };
             let (mic, sys) = (read("mic.wav")?, read("system.wav")?);
-            let (tx, rx) = crossbeam_channel_bounded();
+            let (tx, rx) = milkrice_core::bounded(64);
             let last_speech = Arc::new(Mutex::new(Instant::now()));
             let sink = Arc::new(Sink { app: app.clone(), meeting_id: m.id.clone(), last_speech });
             let session = Session::from_frames(SessionConfig::default(), rx, engine, embedder, sink)?;
@@ -624,10 +625,6 @@ pub fn selftest(app: AppHandle, dir: std::path::PathBuf) {
         }
         app.exit(0);
     });
-}
-
-fn crossbeam_channel_bounded() -> (milkrice_core::Sender<milkrice_core::AudioFrame>, milkrice_core::Receiver<milkrice_core::AudioFrame>) {
-    milkrice_core::bounded(64)
 }
 
 /// Real-time player for MILKRICE_TEST_AUDIO; after the files end it sends silence until stopped.

@@ -16,6 +16,7 @@ pub fn fetch(url: &str) -> Result<String> {
     }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
+        .referer(false)
         .https_only(true)
         .user_agent("Milkrice/0.1 (local meeting notes)")
         .build()?;
@@ -25,7 +26,16 @@ pub fn fetch(url: &str) -> Result<String> {
     if !resp.status().is_success() {
         bail!("calendar fetch failed: HTTP {}", resp.status());
     }
-    let body = resp.text().map_err(|e| e.without_url()).context("reading calendar")?;
+    read_calendar(resp, 32 * 1024 * 1024)
+}
+
+fn read_calendar(reader: impl std::io::Read, limit: u64) -> Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    // Bound chunked responses too. Read errors may include the secret calendar address.
+    reader.take(limit + 1).read_to_end(&mut bytes).map_err(|_| anyhow::anyhow!("reading calendar failed"))?;
+    anyhow::ensure!(bytes.len() as u64 <= limit, "calendar exceeds the size limit");
+    let body = String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
     if !body.contains("BEGIN:VCALENDAR") {
         bail!("that address didn't return an iCal calendar");
     }
@@ -211,7 +221,7 @@ fn parse_events(text: &str, owner_email: Option<&str>) -> Vec<VEvent> {
                     "LOCATION" => e.location = Some(unescape(&p.value)).filter(|s| !s.is_empty()),
                     "DESCRIPTION" => e.description = unescape(&p.value),
                     "URL" => e.url = Some(p.value.clone()),
-                    "X-GOOGLE-CONFERENCE" => e.conference = Some(p.value.clone()),
+                    "X-GOOGLE-CONFERENCE" => e.conference = crate::calendar::meeting_link(&p.value).map(Into::into),
                     "ORGANIZER" => e.organizer = Some(person(&p)),
                     "ATTENDEE" => {
                         let mut a = person(&p);
@@ -272,7 +282,7 @@ fn until_matching_start(rule: &str, start: &Prop) -> String {
                     Some(u) => format!("UNTIL={}", u.format("%Y%m%dT%H%M%SZ")),
                     None => part.to_string(),
                 }
-            } else if !timed_start && !date_only && until.len() >= 8 {
+            } else if !timed_start && !date_only && until.get(..8).is_some_and(|date| date.bytes().all(|b| b.is_ascii_digit())) {
                 format!("UNTIL={}", &until[..8])
             } else {
                 part.to_string()
@@ -313,9 +323,9 @@ fn occurrences(e: &VEvent, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<DateTi
 pub fn parse(text: &str, calendar_name: &str, owner_email: Option<&str>, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<CalEvent> {
     let events = parse_events(text, owner_email);
     // One-off edits of recurring events replace the generated instance.
-    let overrides: HashMap<(String, i64), &VEvent> = events
+    let overrides: HashMap<(&str, i64), &VEvent> = events
         .iter()
-        .filter_map(|e| e.recurrence_id.map(|r| ((e.uid.clone(), r.timestamp()), e)))
+        .filter_map(|e| e.recurrence_id.map(|r| ((e.uid.as_str(), r.timestamp()), e)))
         .collect();
     // Series whose main event (the one without RECURRENCE-ID) is in the feed.
     let parents: std::collections::HashSet<&str> =
@@ -335,7 +345,7 @@ pub fn parse(text: &str, calendar_name: &str, owner_email: Option<&str>, from: D
         for occ in occurrences(e, from, to) {
             // A lone occurrence is its own instance. Looking it up could match another lone
             // occurrence of the same series whose RECURRENCE-ID equals this one's start.
-            let inst = if is_series { overrides.get(&(e.uid.clone(), occ.timestamp())).copied().unwrap_or(e) } else { e };
+            let inst = if is_series { overrides.get(&(e.uid.as_str(), occ.timestamp())).copied().unwrap_or(e) } else { e };
             let (s, ad) = inst.start.unwrap_or((occ, all_day));
             let s = if std::ptr::eq(inst, e) { occ } else { s };
             let own_end = match days {
@@ -438,6 +448,28 @@ mod edge_tests {
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    #[test]
+    fn rejects_unsafe_conference_links_and_uses_the_next_valid_link() {
+        for link in ["file:///tmp/note", "javascript:alert(1)", "https://zoom.us:443@example.com/call"] {
+            let text = feed(&[&format!("UID:test\nDTSTART:20261102T100000Z\nX-GOOGLE-CONFERENCE:{link}\nDESCRIPTION:{link} https://meet.google.com/abc")]);
+            let events = parse(&text, "Work", None, utc(2026, 11, 2, 0, 0), utc(2026, 11, 3, 0, 0));
+            assert_eq!(events[0].meeting_url.as_deref(), Some("https://meet.google.com/abc"));
+        }
+    }
+
+    #[test]
+    fn calendar_size_limit_includes_the_last_byte() {
+        let data = b"BEGIN:VCALENDAR";
+        assert!(read_calendar(&data[..], data.len() as u64).is_ok());
+        assert!(read_calendar(&data[..], data.len() as u64 - 1).is_err());
+    }
+
+    #[test]
+    fn malformed_until_is_left_for_the_rule_parser() {
+        let rule = "FREQ=WEEKLY;UNTIL=2026110日";
+        assert_eq!(until_matching_start(rule, &Prop { value: "20261101".into(), ..Default::default() }), rule);
     }
 
     #[test]

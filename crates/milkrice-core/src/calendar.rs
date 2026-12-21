@@ -1,8 +1,5 @@
 //! Local calendar access via EventKit (reads every account synced into macOS Calendar —
 //! iCloud, Google, Exchange — with no network or sign-in).
-use crate::types::CalEvent;
-use anyhow::Result;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,19 +12,7 @@ pub enum CalendarAuth {
     Unsupported,
 }
 
-pub fn auth_status() -> CalendarAuth {
-    imp::auth_status()
-}
-
-/// Blocks until the user answers the macOS prompt (timeout ~120 s). Returns true if granted.
-pub fn request_access() -> Result<bool> {
-    imp::request_access()
-}
-
-/// Events (not all-day ones filtered out — caller decides) overlapping [start, end), sorted by start.
-pub fn events_between(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<CalEvent>> {
-    imp::events_between(start, end)
-}
+pub use imp::{auth_status, events_between, request_access};
 
 /// Find the first supported video-meeting link (Zoom, Meet, Teams, Webex, Whereby, Around) in `text`.
 pub fn find_meeting_url(text: &str) -> Option<String> {
@@ -38,7 +23,7 @@ pub fn find_meeting_url(text: &str) -> Option<String> {
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ']' | '\\'))
             .unwrap_or(tail.len());
         let candidate = tail[..end].trim_end_matches(['.', ',', ';', '>']);
-        if is_meeting_host(host_of(candidate)) {
+        if meeting_link(candidate).is_some_and(|url| url.host_str().is_some_and(is_meeting_host)) {
             return Some(candidate.to_string());
         }
         rest = &tail["https://".len()..];
@@ -46,10 +31,12 @@ pub fn find_meeting_url(text: &str) -> Option<String> {
     None
 }
 
-fn host_of(url: &str) -> &str {
-    let s = url.strip_prefix("https://").unwrap_or(url);
-    let end = s.find(['/', '?', '#', ':']).unwrap_or(s.len());
-    &s[..end]
+pub(crate) fn meeting_link(candidate: &str) -> Option<reqwest::Url> {
+    if !candidate.starts_with("https://") || candidate.contains(['\\', '\r', '\n', '\t']) {
+        return None;
+    }
+    let url = reqwest::Url::parse(candidate).ok()?;
+    (url.has_host() && url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
 fn is_meeting_host(host: &str) -> bool {

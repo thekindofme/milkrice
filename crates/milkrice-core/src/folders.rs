@@ -8,14 +8,12 @@
 use crate::types::Attendee;
 use std::collections::{HashMap, HashSet};
 
-/// What the suggester knows about a note.
 #[derive(Debug, Clone, Default)]
 pub struct NoteInfo {
     pub title: String,
     pub attendees: Vec<Attendee>,
     /// The note's text (AI notes, else the user's notes). May be empty.
     pub text: String,
-    /// True when the note came from a calendar event.
     pub from_calendar: bool,
 }
 
@@ -62,9 +60,9 @@ fn people(a: &[Attendee]) -> HashSet<String> {
 }
 
 fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
-    let inter = a.intersection(b).count() as f32;
-    let union = a.union(b).count() as f32;
-    if union == 0.0 { 0.0 } else { inter / union }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 { 0.0 } else { inter as f32 / union as f32 }
 }
 
 fn counts(t: &[String]) -> HashMap<&str, f32> {
@@ -84,9 +82,11 @@ fn cosine(a: &HashMap<&str, f32>, b: &HashMap<&str, f32>) -> f32 {
 
 /// How alike two notes are, 0..1, from whatever signals both have.
 pub fn similarity(a: &NoteInfo, b: &NoteInfo) -> f32 {
-    let (ka, kb) = (series_key(&a.title), series_key(&b.title));
-    if a.from_calendar && b.from_calendar && !generic_title(&ka) && ka == kb {
-        return 1.0;
+    if a.from_calendar && b.from_calendar {
+        let key = series_key(&a.title);
+        if !generic_title(&key) && key == series_key(&b.title) {
+            return 1.0;
+        }
     }
     let mut num = 0.0;
     let mut den = 0.0;
@@ -100,10 +100,13 @@ pub fn similarity(a: &NoteInfo, b: &NoteInfo) -> f32 {
         num += 0.3 * jaccard(&ta, &tb);
         den += 0.3;
     }
-    let (xa, xb) = (tokens(&a.text), tokens(&b.text));
-    if xa.len() >= 25 && xb.len() >= 25 {
-        num += 0.3 * cosine(&counts(&xa), &counts(&xb));
-        den += 0.3;
+    let xa = tokens(&a.text);
+    if xa.len() >= 25 {
+        let xb = tokens(&b.text);
+        if xb.len() >= 25 {
+            num += 0.3 * cosine(&counts(&xa), &counts(&xb));
+            den += 0.3;
+        }
     }
     if den == 0.0 { 0.0 } else { num / den }
 }
@@ -113,14 +116,22 @@ pub fn similarity(a: &NoteInfo, b: &NoteInfo) -> f32 {
 /// folder doesn't beat a folder that clearly fits. Returns `(folder_id, score)` if it clears
 /// [`SUGGEST_MIN`].
 pub fn suggest(note: &NoteInfo, filed: &[(String, NoteInfo)]) -> Option<(String, f32)> {
-    let mut per: HashMap<&str, Vec<f32>> = HashMap::new();
+    let mut per: HashMap<&str, (f32, Option<f32>)> = HashMap::new();
     for (fid, other) in filed {
-        per.entry(fid.as_str()).or_default().push(similarity(note, other));
+        let score = similarity(note, other);
+        per.entry(fid)
+            .and_modify(|(first, second)| {
+                *second = Some(second.unwrap_or_default().max(first.min(score)));
+                *first = first.max(score);
+            })
+            .or_insert((score, None));
     }
     let mut best: Option<(String, f32)> = None;
-    for (fid, mut s) in per {
-        s.sort_by(|a, b| b.total_cmp(a));
-        let score = if s[0] >= 1.0 || s.len() == 1 { s[0] } else { (s[0] + s[1]) / 2.0 };
+    for (fid, (first, second)) in per {
+        let score = match second {
+            Some(next) if first < 1.0 => (first + next) / 2.0,
+            _ => first,
+        };
         if best.as_ref().map(|b| score > b.1 || (score == b.1 && fid < b.0.as_str())).unwrap_or(true) {
             best = Some((fid.to_string(), score));
         }
@@ -164,6 +175,22 @@ mod tests {
         ];
         let s = suggest(&note("Contract review", &["Jo Lee", "Max Ng"], true), &filed).unwrap();
         assert_eq!(s.0, "acme");
+    }
+
+    #[test]
+    fn two_best_scores_win_regardless_of_order_and_ties_use_folder_id() {
+        let query = note("Red green blue", &[], false);
+        let mut filed = Vec::new();
+        for id in ["z", "a"] {
+            for title in ["Red", "Red blue", "Yellow", "Green blue"] {
+                filed.push((id.to_string(), note(title, &[], false)));
+            }
+        }
+        let best = suggest(&query, &filed).unwrap();
+        assert_eq!(best.0, "a");
+        assert!((best.1 - 2.0 / 3.0).abs() < 0.001);
+        filed.reverse();
+        assert_eq!(suggest(&query, &filed), Some(best));
     }
 
     #[test]
