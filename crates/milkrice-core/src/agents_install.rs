@@ -9,7 +9,7 @@
 //! - Installing twice changes nothing the second time (no write, no backup).
 //! - Uninstall removes only entries that point at a Milkrice binary, and skill folders that hold
 //!   Milkrice's own SKILL.md.
-use crate::paths::{read_optional, write_atomic};
+use crate::paths;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -332,6 +332,23 @@ impl Log {
 }
 
 // ------------------------------------------------------------------ files: backup, write, remove
+
+/// Agent configs are often links into a dotfiles repository. Edit the file the link points to,
+/// so the link and the repository stay intact.
+fn followed(file: &Path) -> Result<PathBuf> {
+    if file.is_symlink() {
+        return std::fs::canonicalize(file).with_context(|| format!("follow the link {}", file.display()));
+    }
+    Ok(file.to_path_buf())
+}
+
+fn read_optional(file: &Path) -> Result<Option<String>> {
+    paths::read_optional(&followed(file)?)
+}
+
+fn write_atomic(file: &Path, text: &str) -> Result<()> {
+    paths::write_atomic(&followed(file)?, text)
+}
 
 fn backup(env: &Env, file: &Path, log: &mut Log) -> Result<()> {
     if env.dry_run || !file.try_exists()? {
@@ -1451,6 +1468,20 @@ mod tests {
         assert!(is_legacy_cli_target(Path::new("/x/target/release/margin-cli")));
         assert!(!is_legacy_cli_target(Path::new("/Applications/Milkrice.app/Contents/MacOS/milkrice-cli")));
         assert!(!is_legacy_cli_target(Path::new("/usr/local/bin/margin")));
+    }
+
+    #[test]
+    fn edits_a_linked_config_in_place() {
+        let s = sandbox();
+        let real = s.env.home.join("dotfiles/mcp.json");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "{\"other\": 1}\n").unwrap();
+        let link = s.env.home.join(".linked-mcp.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_optional(&link).unwrap().as_deref(), Some("{\"other\": 1}\n"));
+        write_atomic(&link, "{}\n").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}\n");
     }
 
     #[test]

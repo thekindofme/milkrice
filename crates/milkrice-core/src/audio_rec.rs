@@ -99,11 +99,14 @@ impl AudioRecorder {
     /// `base` is the output path without extension, e.g. .../audio/<meeting>/<offset_ms>.
     pub fn create(base: &Path) -> Result<Self> {
         if let Some(dir) = base.parent() {
-            anyhow::ensure!(!dir.is_symlink() && !dir.parent().is_some_and(Path::is_symlink), "recording directory is a symbolic link");
+            anyhow::ensure!(!dir.is_symlink(), "recording directory is a symbolic link");
             std::fs::create_dir_all(dir)?;
         }
-        // In progress under a name `recordings` skips until it is finished.
-        let raw = std::fs::File::create_new(base.with_extension("rec.wav"))?;
+        // In progress under a name `recordings` skips until it is finished. A file left by a
+        // crash is replaced: nothing reads it, and resuming the meeting reuses its offset.
+        let partial = base.with_extension("rec.wav");
+        anyhow::ensure!(!partial.is_symlink(), "recording file is a symbolic link");
+        let raw = std::fs::File::create(partial)?;
         let out = hound::WavWriter::new(std::io::BufWriter::new(raw), spec())?;
         Ok(Self {
             base: base.to_path_buf(),
@@ -245,7 +248,7 @@ pub fn valid_id(id: &str) -> bool {
 /// Kept recordings for a meeting, sorted by the transcript offset they start at.
 pub fn recordings(meeting_id: &str) -> Vec<(u64, PathBuf)> {
     let root = crate::paths::audio_dir();
-    if !valid_id(meeting_id) || root.is_symlink() {
+    if !valid_id(meeting_id) {
         return vec![];
     }
     recordings_in(&root.join(meeting_id))
@@ -490,11 +493,10 @@ fn sample_rate(path: &Path) -> Option<u32> {
 }
 
 fn meeting_dirs(root: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
-    // Retention must never descend through a link and delete unrelated files.
-    (!root.is_symlink())
-        .then(|| std::fs::read_dir(root))
+    // Retention must never descend through a meeting folder that is a link and delete
+    // unrelated files. The audio folder itself may be a link the user made to move recordings.
+    std::fs::read_dir(root)
         .into_iter()
-        .flatten()
         .flatten()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
@@ -518,9 +520,7 @@ pub fn remix_all_split_recordings() -> usize {
 
 pub fn delete_recordings(meeting_id: &str) -> Result<()> {
     anyhow::ensure!(valid_id(meeting_id), "invalid meeting id");
-    let root = crate::paths::audio_dir();
-    anyhow::ensure!(!root.is_symlink(), "audio directory is a symbolic link");
-    let dir = root.join(meeting_id);
+    let dir = crate::paths::audio_dir().join(meeting_id);
     if dir.try_exists()? {
         std::fs::remove_dir_all(&dir).context("deleting recordings")?;
     }
@@ -570,6 +570,29 @@ fn recordings_skip_links_and_unfinished_files() {
     assert!(recordings_in(&link).is_empty());
     assert_eq!(recordings_in(&dir), vec![(10, dir.join("10.wav"))]);
     assert!(AudioRecorder::create(&link.join("10")).is_err());
+}
+
+#[test]
+fn recording_starts_over_a_file_left_by_a_crash() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("abc").join("0");
+    std::fs::create_dir(root.path().join("abc")).unwrap();
+    std::fs::write(base.with_extension("rec.wav"), b"left by a crash").unwrap();
+    assert!(AudioRecorder::create(&base).is_ok());
+}
+
+#[test]
+fn recordings_can_live_behind_a_linked_audio_folder() {
+    use std::os::unix::fs::symlink;
+    let real = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("audio");
+    symlink(real.path(), &root).unwrap();
+    let dir = root.join("abc");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("10.wav"), b"audio").unwrap();
+    assert_eq!(meeting_dirs(&root).count(), 1);
+    assert!(AudioRecorder::create(&dir.join("20")).is_ok());
 }
 
 // The recorder encodes and decodes with macOS's afconvert.
