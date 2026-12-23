@@ -154,3 +154,13 @@ date,tag,asset,kind,downloads
 2026-12-22,v0.1.0,Milkrice_aarch64.app.tar.gz.sig,checksum,2
 2026-12-22,v0.1.0,SHA256SUMS.txt,checksum,3
 2026-12-22,v0.1.0,latest.json,update-check,37
+2026-12-23,v0.1.0,Milkrice_0.1.0_aarch64.dmg,dmg,7
+2026-12-23,v0.1.0,Milkrice_aarch64.app.tar.gz,update-bundle,2
+2026-12-23,v0.1.0,Milkrice_aarch64.app.tar.gz.sig,checksum,2
+2026-12-23,v0.1.0,SHA256SUMS.txt,checksum,3
+2026-12-23,v0.1.0,latest.json,update-check,38
+2026-12-23,v0.1.1,Milkrice_0.1.1_aarch64.dmg,dmg,3
+2026-12-23,v0.1.1,Milkrice_aarch64.app.tar.gz,update-bundle,1
+2026-12-23,v0.1.1,Milkrice_aarch64.app.tar.gz.sig,checksum,1
+2026-12-23,v0.1.1,SHA256SUMS.txt,checksum,1
+2026-12-23,v0.1.1,latest.json,update-check,3
