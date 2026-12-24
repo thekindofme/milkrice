@@ -2,15 +2,16 @@
 //! setting up the vault, pairing, one sync pass against the Mac's store, and status.
 //!
 //! Local state lives in `<data dir>/sync/` (`config.json`, `state.json`). The vault key is kept
-//! in the macOS login keychain, never in the sync folder.
+//! in the login keychain (macOS) or the desktop keyring (Linux), never in the sync folder.
 use crate::{
     crypto::{self, Key},
     folder::{DeviceCard, Vault},
+    keyring,
     merge::{self, Clock, MeetingState, Record},
 };
 use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
-use milkrice_core::{llm, paths, store::Store};
+use milkrice_core::{llm, paths, store::Store, THIS_COMPUTER};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -73,91 +74,75 @@ fn save<T: Serialize>(name: &str, v: &T) -> Result<()> {
 
 /// This Mac's sync setup, or an error when sync was never set up.
 pub fn config() -> Result<Config> {
-    let b = std::fs::read(sync_dir().join("config.json")).context("sync isn't set up on this Mac yet")?;
+    let b = std::fs::read(sync_dir().join("config.json")).with_context(|| format!("sync isn't set up on {THIS_COMPUTER} yet"))?;
     Ok(serde_json::from_slice(&b)?)
 }
 
-// ---------- keychain
-
-pub const KEYCHAIN_SERVICE: &str = "Milkrice Sync";
+// ---------- the vault key
 
 fn store_key(vault_id: &str, key: &Key) -> Result<()> {
     let hex_key = Zeroizing::new(hex::encode(key));
     if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
         return Ok(std::fs::write(path, hex_key.as_bytes())?); // tests only
     }
-    #[cfg(target_os = "macos")]
-    {
-        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, vault_id, hex_key.as_bytes())
-            .context("couldn't save the sync key to the keychain")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (vault_id, hex_key);
-        bail!("the keychain is only available on macOS; set MILKRICE_SYNC_KEYFILE")
-    }
+    keyring::set(vault_id, hex_key.as_bytes()).with_context(|| format!("couldn't save the sync key to the {}", keyring::NAME))
 }
 
 fn load_key(vault_id: &str) -> Result<Key> {
     let hex_key = Zeroizing::new(if let Ok(path) = std::env::var("MILKRICE_SYNC_KEYFILE") {
         std::fs::read_to_string(path)?.into_bytes()
     } else {
-        #[cfg(target_os = "macos")]
-        {
-            security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, vault_id)
-                .context("the sync key isn't in this Mac's keychain")?
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = vault_id;
-            bail!("the keychain is only available on macOS; set MILKRICE_SYNC_KEYFILE")
-        }
+        keyring::get(vault_id).with_context(|| format!("the sync key isn't in the {}", keyring::NAME))?
     });
     let key = Zeroizing::new(hex::decode(std::str::from_utf8(&hex_key)?.trim())?);
-    key.as_slice().try_into().ok().context("bad key in keychain")
+    key.as_slice().try_into().ok().with_context(|| format!("bad key in the {}", keyring::NAME))
 }
 
 fn delete_key(vault_id: &str) -> Result<()> {
     if std::env::var("MILKRICE_SYNC_KEYFILE").is_ok() {
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
-    {
-        // errSecItemNotFound: the key is already gone, which is the goal.
-        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-        if let Err(e) = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, vault_id) {
-            if e.code() != ERR_SEC_ITEM_NOT_FOUND {
-                return Err(e).context("couldn't remove the sync key from the keychain");
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = vault_id;
-    Ok(())
+    keyring::delete(vault_id).with_context(|| format!("couldn't remove the sync key from the {}", keyring::NAME))
 }
 
 pub fn open_vault(cfg: &Config) -> Result<Vault> {
     Vault::open_expecting(&cfg.folder, load_key(&cfg.vault_id)?, &cfg.vault_id)
 }
 
-/// iCloud Drive › Milkrice Sync.
-pub fn default_folder() -> PathBuf {
-    icloud_drive().join("Milkrice Sync")
+/// iCloud Drive › Milkrice Sync. None on Linux, which has no iCloud Drive: the user picks a
+/// folder their phone can also see.
+pub fn default_folder() -> Option<PathBuf> {
+    cfg!(target_os = "macos").then(|| icloud_drive().join("Milkrice Sync"))
 }
 
 pub fn icloud_drive() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join("Library/Mobile Documents/com~apple~CloudDocs")
 }
 
+/// The name the user gave this computer.
 pub fn host_name() -> String {
-    std::process::Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Mac".into())
+    device_name().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_NAME.into())
+}
+
+#[cfg(target_os = "macos")]
+const DEFAULT_NAME: &str = "Mac";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_NAME: &str = "Linux computer";
+
+#[cfg(target_os = "macos")]
+fn device_name() -> Option<String> {
+    let out = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok()?;
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn device_name() -> Option<String> {
+    // The name from Settings › About, or else the network name.
+    let pretty = std::fs::read_to_string("/etc/machine-info").ok().and_then(|t| {
+        let name = t.lines().find_map(|l| l.strip_prefix("PRETTY_HOSTNAME="))?;
+        Some(name.trim_matches('"').to_string()).filter(|n| !n.is_empty())
+    });
+    pretty.or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
 }
 
 fn now_rfc3339() -> String {
@@ -170,12 +155,12 @@ fn wall_ms() -> u64 {
 
 // ---------- setup
 
-/// Create a new encrypted vault in `folder` (default: iCloud Drive › Milkrice Sync).
+/// Create a new encrypted vault in `folder` (default: `default_folder`).
 pub fn init(folder: Option<PathBuf>) -> Result<Config> {
     if let Ok(c) = config() {
         bail!("sync is already set up here (folder: {})", c.folder.display());
     }
-    let folder = folder.unwrap_or_else(default_folder);
+    let folder = folder.or_else(default_folder).context("choose a folder your iPhone can also see")?;
     if folder.starts_with(dirs::home_dir().unwrap_or_default().join("Library/Mobile Documents")) && !icloud_drive().exists() {
         bail!("iCloud Drive isn't turned on for this Mac. Turn it on in System Settings › Apple Account › iCloud, or choose another folder.");
     }

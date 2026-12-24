@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 # The `milkrice-sync` command (pairing, sync loop, notes for the iPhone). Pulls in milkrice-core.
-desktop = ["dep:milkrice-core", "dep:chrono", "dep:rusqlite", "dep:qrcode", "dep:security-framework", "dep:dirs"]
+desktop = ["dep:milkrice-core", "dep:chrono", "dep:rusqlite", "dep:qrcode", "dep:security-framework", "dep:secret-service", "dep:dirs"]
 
 [dependencies]
 anyhow = "1"
@@ -31,6 +31,9 @@ dirs = { version = "6", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3", optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"], optional = true }
 
 [[bin]]
 name = "milkrice-sync"

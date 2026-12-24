@@ -14,6 +14,8 @@ pub mod crypto;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod folder;
+#[cfg(feature = "desktop")]
+pub mod keyring;
 pub mod merge;
 pub mod pair;
 pub mod pairing;
