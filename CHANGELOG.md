@@ -4,6 +4,8 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 
 ## Unreleased
 
+- Milkrice for Linux (x86_64): the same app, with Linux's own audio capture (PipeWire or PulseAudio), calendars (Evolution Data Server), keyring, tray, notifications and packages (.deb, .rpm, AppImage)
+
 ## 0.1.1 (2026-12-21)
 
 - Security: updated `cookie`, `curve25519-dalek`, the bundled SQLite, `serde_json` and `url` to clear seven RustSec advisories, and replaced yanked crates

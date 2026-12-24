@@ -1,6 +1,6 @@
 # Working on Milkrice
 
-Local-first AI meeting notes for macOS. This file is the working agreement for anyone changing the code, human or agent. `CONTRIBUTING.md` covers setup; this covers how to make a change that stays healthy.
+Local-first AI meeting notes for macOS and Linux. This file is the working agreement for anyone changing the code, human or agent. `CONTRIBUTING.md` covers setup; this covers how to make a change that stays healthy.
 
 ## Map
 
@@ -20,14 +20,15 @@ scripts/check.sh          # everything CI runs that your OS can run
 scripts/check.sh --fast   # static checks only, a few seconds
 ```
 
-On Linux only core and sync build; `src-tauri` and the macOS-only parts of core are compiled by CI. If a Linux sandbox can't download ONNX Runtime, run `source scripts/checks/linux-env.sh` first. If you change code you could not compile, say so in the pull request and read the CI result before calling it done.
+The app ships on macOS and Linux from this one tree. Each system compiles only its own parts, so code for the other one is checked by CI alone. If a Linux sandbox can't download ONNX Runtime, run `source scripts/checks/linux-env.sh` first. If you change code you could not compile, say so in the pull request and read the CI result before calling it done.
 
 ## Product rules that are not negotiable
 
 - **Telemetry-free.** The app makes no network call the user didn't ask for. No analytics, crash reporting or "anonymous usage" pings. A new host must be added to `APP_HOSTS` in `scripts/checks/repo_checks.py` with the reason a user would accept.
-- **Audio and transcripts stay on the Mac** unless the user chose a cloud AI provider, and then only the text needed for that request is sent.
+- **Audio and transcripts stay on the computer** unless the user chose a cloud AI provider, and then only the text needed for that request is sent.
 - **The website says "beta"** until the iPhone app is on the App Store. Don't remove that wording.
 - **Docs and site copy describe what ships.** If the catalog, a size, a command or a version changes, change every place that states it in the same pull request.
+- **macOS and Linux stay in step.** A feature lands on both, or the pull request says why not. Put the difference in one small module per concern in core (`audio`, `calendar`, `detect`, `permissions`, `recording_file`, the sync `keyring`) and in `ui/platform.js`, not in scattered checks.
 - **The sync format is a contract.** A change to bytes on the wire, file names or merge rules needs a format version bump, new test vectors in `crates/milkrice-sync/tests/vectors/`, and the matching change in the iPhone repo.
 
 ## Engineering rules
@@ -50,7 +51,7 @@ On Linux only core and sync build; `src-tauri` and the macOS-only parts of core 
 `.github/workflows/ci.yml` runs three jobs on every pull request:
 
 - **checks**: `scripts/checks/repo_checks.py` (UI commands match registered Rust commands, no host outside the allowlist, no third-party scripts on the site, site links resolve, no orphaned site assets or scripts, no untracked TODOs or debug logging, file size ceilings, version numbers agree), plus syntax checks for JS, shell and Python.
-- **linux**: clippy and tests for core and sync, and `cargo machete` for unused dependencies.
+- **linux**: clippy for the whole workspace with warnings as errors, all tests, and `cargo machete` for unused dependencies.
 - **macos**: clippy for the whole workspace with warnings as errors, and all tests.
 
 When a check fails, fix the code. Changing an allowlist or a ceiling is a decision the pull request description has to justify. Never skip, disable or delete a test to get green.
