@@ -389,7 +389,7 @@ pub fn auto_started(app: &AppHandle, ev: &CalEvent) {
     let id = state.recording.lock().as_ref().map(|r| r.meeting_id.clone());
     *state.auto_recording.lock() = id.clone();
     let title = if ev.title.trim().is_empty() { "Untitled meeting" } else { ev.title.trim() };
-    notify(app, &format!("Recording automatically: {title}"), "Auto-record is on. Stop or turn it off from the menu bar or the Milkrice window.");
+    notify(app, &format!("Recording automatically: {title}"), &format!("Auto-record is on. Stop or turn it off from {} or the Milkrice window.", crate::tray::PLACE));
     let _ = app.emit("auto-recording", json!({"meeting_id": id, "title": title}));
     emit_rec_state(app);
 }

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "milkrice-desktop",
+  "app": {
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$DATA/Milkrice/audio/**"
+        ]
+      },
+      "csp": "default-src 'self'; connect-src 'self' asset:; img-src 'self' asset: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "targets": [
+      "deb",
+      "rpm",
+      "appimage"
+    ],
+    "linux": {
+      "deb": {
+        "section": "sound",
+        "depends": [
+          "libpulse0",
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good"
+        ],
+        "recommends": [
+          "evolution-data-server",
+          "gnome-keyring | kwalletmanager",
+          "xdg-utils"
+        ],
+        "files": {
+          "/usr/bin/milkrice": "../target/release/milkrice-cli"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "pulseaudio-libs",
+          "gstreamer1-plugins-base",
+          "gstreamer1-plugins-good"
+        ],
+        "recommends": [
+          "evolution-data-server",
+          "xdg-utils"
+        ],
+        "files": {
+          "/usr/bin/milkrice": "../target/release/milkrice-cli"
+        }
+      },
+      "appimage": {
+        "files": {
+          "/usr/bin/milkrice": "../target/release/milkrice-cli"
+        },
+        "bundleMediaFramework": true
+      }
+    },
+    "longDescription": "Records and transcribes your meetings on this computer, and turns your rough notes into full ones with the AI you already use. No account and no telemetry."
+  }
+}

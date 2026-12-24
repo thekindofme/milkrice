@@ -215,9 +215,33 @@ player.el.onended = () => {
 // play() rejects with AbortError whenever a newer play/pause/seek interrupts it: not an error.
 const playQuietly = () => player.el.play().catch((e) => { if (e?.name !== "AbortError") fail(e); });
 
+// Point the player at a recording. WebKitGTK's player can't open the app's asset: links, so on
+// Linux the file is read into memory first (about 60 MB for an hour).
+function loadRecording(src) {
+  const a = player.el;
+  releaseRecording();
+  if (!LINUX) { a.src = src; return; }
+  a.removeAttribute("src");
+  a.load();
+  fetch(src).then((r) => (r.ok ? r.blob() : Promise.reject(new Error("Couldn't read this recording")))).then((blob) => {
+    if (a.dataset.src === src) a.src = URL.createObjectURL(blob);
+  }).catch((e) => {
+    if (a.dataset.src !== src) return;
+    delete a.dataset.src; // so the next click tries again
+    fail(e);
+  });
+}
+function releaseRecording() { if (player.el.src.startsWith("blob:")) URL.revokeObjectURL(player.el.src); }
+player.el.onerror = () => {
+  if (!player.el.dataset.src) return;
+  delete player.el.dataset.src;
+  fail("This recording couldn't be played");
+};
+
 function stopPlayer() {
   player.token++;
   player.el.pause();
+  releaseRecording();
   if (player.el.dataset.src) { delete player.el.dataset.src; player.el.removeAttribute("src"); player.el.load(); }
   player.meeting = null;
 }
@@ -243,7 +267,7 @@ function playAt(ms, { autoplay = true, lead = 500 } = {}) {
   if (a.dataset.src !== src) {
     a.pause();
     a.dataset.src = src;
-    a.src = src;
+    loadRecording(src);
     a.addEventListener("loadedmetadata", seek, { once: true });
   } else if (a.readyState >= 1) seek();
   else a.addEventListener("loadedmetadata", seek, { once: true });

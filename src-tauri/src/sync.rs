@@ -156,7 +156,7 @@ pub fn status() -> Value {
             "setup": false,
             "icloud_available": icloud,
             "default_folder": desktop::default_folder(),
-            "default_has_vault": desktop::folder_has_vault(&desktop::default_folder()),
+            "default_has_vault": desktop::default_folder().is_some_and(|f| desktop::folder_has_vault(&f)),
         });
     };
     let (last_ok, error, pairing, counts) = {

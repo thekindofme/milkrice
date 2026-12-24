@@ -110,7 +110,7 @@ pub async fn grant_permission(app: AppHandle, kind: String) -> R<Value> {
         // automatically once it has asked.
         if p == Permission::SystemAudio {
             if let Some(b) = bundle_path() {
-                let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(b).spawn();
+                let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(b).spawn(); // the Settings pane is enough
             }
         }
         opened = true;
@@ -131,6 +131,16 @@ pub fn open_permission_settings(kind: String) -> R<()> {
         _ => Permission::Calendar,
     };
     open_settings(p).map_err(e)
+}
+
+#[tauri::command]
+pub async fn revoke_calendar_access(app: AppHandle) -> R<()> {
+    blocking(move || {
+        milkrice_core::calendar::revoke_access()?;
+        scheduler::refresh_events(&app);
+        Ok(())
+    })
+    .await
 }
 
 /// Screen & System Audio Recording only takes effect after a relaunch.
@@ -343,7 +353,7 @@ pub fn hidden_events(state: State<AppState>) -> Vec<HiddenEvent> {
     state.settings().hidden_events.into_iter().filter(|h| h.start.is_none_or(|t| t > cutoff)).rev().collect()
 }
 
-/// Hide a calendar event from Coming up, the menu bar, nudges and auto-record: the whole
+/// Hide a calendar event from Coming up, the tray menu, nudges and auto-record: the whole
 /// recurring series, or just this occurrence.
 #[tauri::command]
 pub fn hide_event(app: AppHandle, state: State<AppState>, event_id: String, series: bool) -> R<HiddenEvent> {
@@ -895,15 +905,8 @@ pub async fn ask_all(app: AppHandle, question: String) -> R<String> {
 // ------------------------------------------------------------------ agents (CLI, MCP, skill)
 // The logic lives in milkrice_core::agents_install, shared with `milkrice agents …`.
 
-/// The milkrice-cli shipped next to this app's binary.
-pub fn cli_path() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let p = exe.parent()?.join("milkrice-cli");
-    p.is_file().then_some(p)
-}
-
 fn agents_env() -> agents_install::Env {
-    agents_install::Env::from_system(cli_path())
+    agents_install::Env::from_system(crate::cli::shipped())
 }
 
 #[tauri::command]
@@ -973,11 +976,11 @@ pub async fn open_in_obsidian(app: AppHandle, id: String) -> R<()> {
             _ => format!("%{b:02X}"),
         }).collect::<String>()
     );
-    let ok = std::process::Command::new("/usr/bin/open").arg(&url).status().map(|s| s.success()).unwrap_or(false);
-    if !ok {
-        let _ = std::process::Command::new("/usr/bin/open").arg(&path).status();
-    }
-    Ok(())
+    blocking(move || {
+        anyhow::ensure!(crate::open::open(&url) || crate::open::open(&path), "No app is set up to open {}", path.display());
+        Ok(())
+    })
+    .await
 }
 
 // ------------------------------------------------------------------ export

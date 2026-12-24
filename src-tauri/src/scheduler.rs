@@ -101,7 +101,7 @@ pub fn refresh_events(app: &AppHandle) {
     if auth == CalendarAuth::Authorized {
         match calendar::events_between(now - CDur::hours(12), now + CDur::days(7)) {
             Ok(v) => evs = v,
-            Err(e) => log::warn!("calendar: reading macOS calendars failed: {e}"),
+            Err(e) => log::warn!("calendar: reading this computer's calendars failed: {e}"),
         }
     }
     // Subscribed calendars (e.g. Google's secret iCal address) — read-only, no sign-in.

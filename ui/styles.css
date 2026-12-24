@@ -14,8 +14,8 @@
   --sage: #5f8358;
   --sage-soft: rgba(95, 131, 88, 0.14);
   --shadow: 0 8px 24px -14px rgba(40, 30, 20, 0.22);
-  --serif: "New York", ui-serif, "Iowan Old Style", Georgia, serif;
-  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --serif: "New York", ui-serif, "Iowan Old Style", Georgia, "Source Serif 4", "Noto Serif", "DejaVu Serif", serif;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   --radius: 12px;
   --sp1: #e2603a; --sp2: #3f7d8c; --sp3: #8a5fb0; --sp4: #6f7f69; --sp5: #b8892d; --sp6: #c04d7a;
@@ -57,6 +57,8 @@ svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width:
 .app { display: grid; grid-template-columns: 252px 1fr; height: 100vh; }
 .drag { -webkit-app-region: drag; }
 .titlebar { height: 44px; }
+/* The window has its own title bar here, so there are no traffic lights to clear. */
+.linux .titlebar { height: 14px; }
 .topbar { position: absolute; inset: 0 0 auto 0; height: 36px; z-index: 1; }
 
 /* ---------- sidebar */
@@ -227,6 +229,8 @@ select.chip { appearance: none; -webkit-appearance: none; padding-right: 22px; b
 .switch.on { background: var(--sage); }
 .switch.on::after { transform: translateX(14px); }
 select.field, input.field { border: 1px solid var(--line-2); background: var(--card); border-radius: 8px; padding: 6px 9px; font: inherit; color: var(--ink); outline: none; max-width: 260px; }
+/* WebKitGTK draws its own menu button over these colours unless told not to. */
+.linux select.field { appearance: none; -webkit-appearance: none; padding-right: 26px; background-repeat: no-repeat; background-size: 5px 5px; background-image: linear-gradient(45deg, transparent 50%, var(--ink-3) 50%), linear-gradient(135deg, var(--ink-3) 50%, transparent 50%); background-position: calc(100% - 14px) 55%, calc(100% - 9px) 55%; }
 
 /* model cards, in the spirit of Handy's picker */
 .models-toolbar { display: flex; justify-content: space-between; align-items: center; margin: 18px 0 8px; }

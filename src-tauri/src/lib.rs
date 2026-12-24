@@ -1,6 +1,8 @@
+mod cli;
 mod commands;
 mod export;
 mod ics;
+mod open;
 mod recorder;
 mod scheduler;
 mod state;
@@ -33,7 +35,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::Builder::new().macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent).build())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::new(store))
         .setup(|app| {
@@ -68,7 +70,7 @@ pub fn run() {
             // If the app was moved, ~/.local/bin/milkrice may point at the old location: fix it.
             std::thread::spawn(|| {
                 let home = dirs::home_dir().unwrap_or_default();
-                if milkrice_core::agents_install::repair_cli_link(&home, commands::cli_path().as_deref()) {
+                if milkrice_core::agents_install::repair_cli_link(&home, cli::shipped().as_deref()) {
                     log::info!("repointed ~/.local/bin/milkrice at this app");
                 }
             });
@@ -97,6 +99,7 @@ pub fn run() {
             commands::permissions,
             commands::grant_permission,
             commands::open_permission_settings,
+            commands::revoke_calendar_access,
             commands::restart_app,
             commands::input_devices,
             commands::audio_devices,
@@ -168,7 +171,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Milkrice")
         .run(|app, event| match event {
-            // Closing the window keeps Milkrice in the menu bar so it can catch meetings.
+            // Closing the window keeps Milkrice in the menu bar or tray so it can catch meetings.
             RunEvent::WindowEvent { label, event: WindowEvent::CloseRequested { api, .. }, .. } if label == "main" => {
                 api.prevent_close();
                 if let Some(w) = app.get_webview_window("main") {
@@ -212,7 +215,7 @@ fn migrate_login_item(app: &tauri::AppHandle) {
     }
 }
 
-/// Log to ~/Library/Application Support/Milkrice/milkrice.log (rotated at 5 MB) and stderr.
+/// Log to milkrice.log in the data folder (rotated at 5 MB) and stderr.
 fn init_logging() {
     use std::io::Write;
     let path = milkrice_core::paths::data_dir().join("milkrice.log");
