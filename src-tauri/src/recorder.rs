@@ -333,10 +333,31 @@ fn start_locked(app: &AppHandle, meeting_id: &str, event_end: Option<DateTime<Ut
     Ok(())
 }
 
+/// Take the active recording to end it. Until `save` is done with it, it counts as finishing.
+fn take_recording(state: &AppState) -> Option<ActiveRecording> {
+    let mut recording = state.recording.lock();
+    let rec = recording.take()?;
+    *state.finishing.lock() += 1;
+    Some(rec)
+}
+
+/// End the session (which transcribes what is still queued) and save the outcome.
+fn save(app: &AppHandle, rec: ActiveRecording) {
+    let state = app.state::<AppState>();
+    let result = rec.session.stop();
+    if let Err(e) = state.store.mark_stopped(&rec.meeting_id, rec.offset_ms + result.duration_ms) {
+        log::error!("closing the meeting: {e:#}");
+    }
+    tidy_speakers(&state, &rec.meeting_id, &result.relabel);
+    state.voiceprints.lock().insert(rec.meeting_id, result.clusterer);
+    *state.finishing.lock() -= 1;
+    state.finished.notify_all();
+}
+
 /// Stop the active recording (if any). Runs the AI pass in the background when enabled.
 pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
     let state = app.state::<AppState>();
-    let Some(rec) = state.recording.lock().take() else { return Ok(()) };
+    let Some(rec) = take_recording(&state) else { return Ok(()) };
     *state.auto_recording.lock() = None;
     emit_rec_state(app);
     let _ = app.emit("rec-state", json!({"recording": false, "finishing": rec.meeting_id}));
@@ -344,11 +365,7 @@ pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
     std::thread::spawn(move || {
         let state = app2.state::<AppState>();
         let id = rec.meeting_id.clone();
-        let offset = rec.offset_ms;
-        let result = rec.session.stop();
-        let _ = state.store.mark_stopped(&id, offset + result.duration_ms);
-        tidy_speakers(&state, &id, &result.relabel);
-        state.voiceprints.lock().insert(id.clone(), result.clusterer);
+        save(&app2, rec);
         let _ = app2.emit("meeting-updated", json!({"id": id}));
         emit_rec_state(&app2);
         crate::export::schedule(&app2, &id);
@@ -362,22 +379,17 @@ pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
     Ok(())
 }
 
-/// Stop and wait (bounded) so quitting, restarting or deleting never loses the end of a meeting.
+/// Stop and wait (bounded) so quitting, restarting or deleting never loses the end of a meeting,
+/// including one that was stopped a moment ago and is still being saved.
 pub fn stop_and_wait(app: &AppHandle, timeout: std::time::Duration) {
     let state = app.state::<AppState>();
-    let Some(rec) = state.recording.lock().take() else { return };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let app2 = app.clone();
-    std::thread::spawn(move || {
-        let state = app2.state::<AppState>();
-        let result = rec.session.stop();
-        let _ = state.store.mark_stopped(&rec.meeting_id, rec.offset_ms + result.duration_ms);
-        tidy_speakers(&state, &rec.meeting_id, &result.relabel);
-        state.voiceprints.lock().insert(rec.meeting_id.clone(), result.clusterer);
-        let _ = tx.send(());
-    });
-    if rx.recv_timeout(timeout).is_err() {
-        log::warn!("recording did not finish within {timeout:?}; the startup sweep will close it");
+    if let Some(rec) = take_recording(&state) {
+        let app = app.clone();
+        std::thread::spawn(move || save(&app, rec));
+    }
+    let mut finishing = state.finishing.lock();
+    if state.finished.wait_while_for(&mut finishing, |n| *n > 0, timeout).timed_out() {
+        log::warn!("recording did not finish within {timeout:?}; the next launch will");
     }
 }
 
@@ -761,7 +773,11 @@ pub fn swap_input(app: &AppHandle) -> Result<()> {
     let Some(rec) = state.recording.lock().take() else { return Ok(()) };
     let id = rec.meeting_id.clone();
     let res = rec.session.stop();
-    state.store.mark_stopped(&id, rec.offset_ms + res.duration_ms)?;
     state.voiceprints.lock().insert(id.clone(), res.clusterer);
-    start_locked(app, &id, rec.event_end)
+    state
+        .store
+        .mark_stopped(&id, rec.offset_ms + res.duration_ms)
+        .and_then(|()| start_locked(app, &id, rec.event_end))
+        // Nothing is recording any more, and the window has to show that.
+        .inspect_err(|_| emit_rec_state(app))
 }

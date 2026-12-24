@@ -1,4 +1,5 @@
-//! Commands invoked from the UI. Long work runs on blocking threads so the UI never stalls.
+//! Commands invoked from the UI. A plain command runs on the main thread and freezes the window
+//! while it does, so whatever can wait (devices, the keyring, processes) is `async`.
 use crate::state::{AppState, HiddenEvent, Settings};
 use crate::{recorder, scheduler};
 
@@ -57,7 +58,7 @@ pub fn save_settings(app: AppHandle, state: State<AppState>, mut settings: Setti
 }
 
 /// Status of every permission Milkrice uses, for the guided permissions panel.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn permissions(app: AppHandle) -> Value {
     use milkrice_core::permissions::{status, Permission};
     use tauri_plugin_notification::{NotificationExt, PermissionState};
@@ -150,7 +151,7 @@ pub fn restart_app(app: AppHandle) {
     app.restart();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn input_devices() -> Vec<String> {
     audio::list_input_devices()
 }
@@ -199,10 +200,12 @@ pub async fn set_mic(app: AppHandle, device: Option<String>) -> R<()> {
 }
 
 /// Live input level for the picker, emitted as "mic-test" events (~12/s) until stopped.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mic_test(app: AppHandle, device: Option<String>, on: bool) -> R<()> {
     let state = app.state::<AppState>();
-    if let Some(h) = state.mic_test.lock().take() {
+    // Held throughout, so switching off can't overtake a device that is still opening.
+    let mut running = state.mic_test.lock();
+    if let Some(h) = running.take() {
         h.stop();
     }
     if !on {
@@ -210,7 +213,8 @@ pub fn mic_test(app: AppHandle, device: Option<String>, on: bool) -> R<()> {
     }
     let (tx, rx) = milkrice_core::bounded::<milkrice_core::AudioFrame>(32);
     let handle = audio::start_mic(device.filter(|d| !d.is_empty()), tx).map_err(e)?;
-    *state.mic_test.lock() = Some(handle);
+    *running = Some(handle);
+    let app = app.clone();
     std::thread::spawn(move || {
         let mut peak = 0f32;
         let mut last = std::time::Instant::now();
@@ -621,12 +625,12 @@ pub fn update_segment(state: State<AppState>, id: i64, text: String) -> R<()> {
     state.store.update_segment_text(id, &text).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_meeting(app: AppHandle, state: State<AppState>, id: String) -> R<()> {
     if state.recording.lock().as_ref().map(|r| r.meeting_id == id).unwrap_or(false) {
         recorder::stop_and_wait(&app, std::time::Duration::from_secs(20));
     }
-    let _ = milkrice_core::audio_rec::delete_recordings(&id);
+    milkrice_core::audio_rec::delete_recordings(&id).map_err(e)?;
     state.store.delete_meeting(&id).map_err(e)
 }
 
@@ -1067,7 +1071,7 @@ pub fn sync_now() {
     crate::sync::wake()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_leave() -> R<()> {
     crate::sync::leave().map_err(e)
 }
