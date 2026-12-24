@@ -4,6 +4,8 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 
 ## Unreleased
 
+- The transcript stays quick during long recordings: a new line is added on its own instead of redrawing every line, and text you have selected stays selected
+
 ## 0.1.1 (2026-12-21)
 
 - Security: updated `cookie`, `curve25519-dalek`, the bundled SQLite, `serde_json` and `url` to clear seven RustSec advisories, and replaced yanked crates
