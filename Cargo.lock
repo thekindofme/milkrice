@@ -2908,7 +2908,6 @@ dependencies = [
  "proptest",
  "qrcode",
  "rand 0.8.8",
- "rusqlite",
  "security-framework",
  "serde",
  "serde_json",

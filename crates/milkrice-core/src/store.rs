@@ -156,6 +156,15 @@ CREATE TABLE IF NOT EXISTS folder_series (
 CREATE TABLE IF NOT EXISTS folder_hints (meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE, hint TEXT NOT NULL);
 "#;
 
+/// Returns the new row's id.
+fn insert_segment(c: &Connection, meeting_id: &str, s: &Segment) -> Result<i64> {
+    c.execute(
+        "INSERT INTO segments (meeting_id,start_ms,end_ms,source,speaker,text) VALUES (?1,?2,?3,?4,?5,?6)",
+        params![meeting_id, s.start_ms as i64, s.end_ms as i64, src_str(s.source), s.speaker, s.text],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
 fn src_str(s: AudioSource) -> &'static str {
     match s {
         AudioSource::Mic => "mic",
@@ -362,6 +371,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_duration(&self, id: &str, duration_ms: u64) -> Result<()> {
+        self.conn.lock().execute("UPDATE meetings SET duration_ms=?1 WHERE id=?2", params![duration_ms as i64, id])?;
+        Ok(())
+    }
+
     pub fn mark_started(&self, id: &str) -> Result<()> {
         let c = self.conn.lock();
         c.execute(
@@ -434,12 +448,19 @@ impl Store {
     }
 
     pub fn add_segment(&self, meeting_id: &str, s: &Segment) -> Result<i64> {
-        let c = self.conn.lock();
-        c.execute(
-            "INSERT INTO segments (meeting_id,start_ms,end_ms,source,speaker,text) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![meeting_id, s.start_ms as i64, s.end_ms as i64, src_str(s.source), s.speaker, s.text],
-        )?;
-        Ok(c.last_insert_rowid())
+        insert_segment(&self.conn.lock(), meeting_id, s)
+    }
+
+    /// Swap a meeting's whole transcript, or keep the old one if any line can't be saved.
+    pub fn replace_segments(&self, meeting_id: &str, segments: &[Segment]) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM segments WHERE meeting_id=?1", [meeting_id])?;
+        for s in segments {
+            insert_segment(&tx, meeting_id, s)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Total transcribed speech in a meeting so far (both sides), in ms.

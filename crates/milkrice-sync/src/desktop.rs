@@ -277,12 +277,6 @@ fn local_fields(
     Ok(Some(f))
 }
 
-fn db_conn() -> Result<rusqlite::Connection> {
-    let c = rusqlite::Connection::open(paths::db_path())?;
-    c.busy_timeout(std::time::Duration::from_secs(5))?;
-    Ok(c)
-}
-
 /// Apply another device's changes to the Mac's store.
 fn apply(store: &Store, id: &str, changes: &BTreeMap<String, Value>, merged: &Record) -> Result<()> {
     let s = |k: &str| merged.fields.get(k).and_then(|x| x.v.as_str()).unwrap_or("").to_string();
@@ -310,42 +304,36 @@ fn apply(store: &Store, id: &str, changes: &BTreeMap<String, Value>, merged: &Re
         store.create_meeting(&m)?;
         store.set_field(id, "enhanced_by", &s("enhanced_by"))?;
         store.set_field(id, "stt_model", &s("transcribed_by"))?;
-        replace_transcript(id, merged.fields.get("transcript").map(|x| &x.v))?;
+        if let Some(t) = merged.fields.get("transcript") {
+            store.replace_segments(id, &transcript_segments(&t.v))?;
+        }
         return Ok(());
     }
     for (k, v) in changes {
         match k.as_str() {
             "title" | "notes" | "enhanced" | "enhanced_by" => store.set_field(id, k, v.as_str().unwrap_or(""))?,
             "transcribed_by" => store.set_field(id, "stt_model", v.as_str().unwrap_or(""))?,
-            "transcript" => replace_transcript(id, Some(v))?,
-            "duration_ms" => {
-                db_conn()?.execute("UPDATE meetings SET duration_ms=?1 WHERE id=?2", rusqlite::params![v.as_i64().unwrap_or(0), id])?;
-            }
+            "transcript" => store.replace_segments(id, &transcript_segments(v))?,
+            "duration_ms" => store.set_duration(id, v.as_u64().unwrap_or(0))?,
             _ => {}
         }
     }
     Ok(())
 }
 
-fn replace_transcript(id: &str, v: Option<&Value>) -> Result<()> {
-    let mut c = db_conn()?;
-    let tx = c.transaction()?;
-    tx.execute("DELETE FROM segments WHERE meeting_id=?1", [id])?;
-    for row in v.and_then(|v| v.as_array()).into_iter().flatten() {
-        let Some(r) = row.as_array() else { continue };
-        tx.execute(
-            "INSERT INTO segments (meeting_id,start_ms,end_ms,source,speaker,text) VALUES (?1,?2,?3,'mic',?4,?5)",
-            rusqlite::params![
-                id,
-                r.first().and_then(|x| x.as_i64()).unwrap_or(0),
-                r.get(1).and_then(|x| x.as_i64()).unwrap_or(0),
-                r.get(2).and_then(|x| x.as_str()).unwrap_or("Speaker"),
-                r.get(3).and_then(|x| x.as_str()).unwrap_or("")
-            ],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
+/// The record's `[start_ms, end_ms, speaker, text]` rows. The format doesn't say which side of a
+/// call a line came from, so they all count as the microphone.
+fn transcript_segments(v: &Value) -> Vec<milkrice_core::types::Segment> {
+    let rows = v.as_array().into_iter().flatten().filter_map(Value::as_array);
+    rows.map(|r| milkrice_core::types::Segment {
+        id: 0, // the store assigns one
+        start_ms: r.first().and_then(Value::as_u64).unwrap_or(0),
+        end_ms: r.get(1).and_then(Value::as_u64).unwrap_or(0),
+        source: milkrice_core::types::AudioSource::Mic,
+        speaker: r.get(2).and_then(Value::as_str).unwrap_or("Speaker").into(),
+        text: r.get(3).and_then(Value::as_str).unwrap_or("").into(),
+    })
+    .collect()
 }
 
 #[derive(Debug, Default, Serialize)]
