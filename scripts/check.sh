@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Everything CI checks, in one command. Run it before you push.
 #
-# On macOS it checks the whole workspace. On Linux it checks what builds there (the engine
-# and sync crates; the desktop shell needs macOS) and says so.
+# It checks the whole workspace as built for this system. Code for the other one (macOS or
+# Linux) is compiled only by CI.
 # `scripts/check.sh --fast` skips the Rust build and runs only the static checks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,19 +22,12 @@ fi
 
 [ "${1:-}" = "--fast" ] && exit 0
 
-if [ "$(uname)" = "Darwin" ]; then
-  step "Clippy (workspace)"
-  cargo clippy --workspace --all-targets -- -D warnings
-  step "Tests (workspace)"
-  cargo test --workspace
-else
-  step "Clippy (core, sync)"
-  cargo clippy -p milkrice-core -p milkrice-sync --all-targets --all-features -- -D warnings -A dead_code
-  step "Tests (core, sync)"
-  cargo test -p milkrice-core -p milkrice-sync --all-features
-  cargo test -p milkrice-sync
-  printf '\nNot checked on Linux: src-tauri and the macOS-only parts of milkrice-core. CI covers them.\n'
-fi
+step "Clippy"
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+step "Tests"
+cargo test --workspace --all-features
+cargo test -p milkrice-sync
+printf '\nNot checked here: code for the other system (macOS or Linux). CI covers it.\n'
 
 if command -v cargo-machete >/dev/null; then
   step "Unused dependencies"

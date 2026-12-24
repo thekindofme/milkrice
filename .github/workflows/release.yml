@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v0.1.0 to build a draft GitHub release (DMG, updater bundle + signature,
-# latest.json, SHA256SUMS.txt). Signing + notarization switch on automatically when the
+# Push a tag like v0.1.0 to build a draft GitHub release (DMG, Linux packages, updater bundles +
+# signatures, latest.json, SHA256SUMS.txt). Signing + notarization switch on automatically when the
 # Apple secrets exist; otherwise an unsigned test build is produced. See docs/RELEASING.md.
 on:
   push:
@@ -106,14 +106,15 @@ jobs:
       - name: Compose release notes
         id: notes
         run: |
+          linux="Linux: x86_64, Ubuntu 24.04, Debian 13, Fedora 40 or later."
           {
             echo 'body<<EOF'
             if [ "${{ steps.detect.outputs.sign }}" = "true" ] && [ "${{ steps.detect.outputs.notarize }}" = "true" ]; then
-              echo "Milkrice ${GITHUB_REF_NAME#v}. Signed and notarized. Apple Silicon, macOS 14.2 or later."
+              echo "Milkrice ${GITHUB_REF_NAME#v}. Signed and notarized. Apple Silicon, macOS 14.2 or later. $linux"
             elif [ "${{ steps.detect.outputs.sign }}" = "true" ]; then
-              echo "Milkrice ${GITHUB_REF_NAME#v}. Signed but NOT notarized. Apple Silicon, macOS 14.2 or later."
+              echo "Milkrice ${GITHUB_REF_NAME#v}. Signed but NOT notarized. Apple Silicon, macOS 14.2 or later. $linux"
             else
-              echo "Unsigned test build. macOS will refuse to open it without right-click > Open; do not distribute."
+              echo "Unsigned test build. macOS will refuse to open it without right-click > Open; do not distribute. $linux"
             fi
             echo
             echo "See CHANGELOG.md for what changed. SHA-256 sums are in SHA256SUMS.txt."
@@ -171,3 +172,73 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/milkrice-build.keychain-db" || true
           rm -f "$RUNNER_TEMP/AuthKey.p8"
+
+  # Adds the Linux packages to the draft the macOS job made. It runs afterwards because both
+  # write latest.json and SHA256SUMS.txt.
+  linux:
+    needs: build
+    # The oldest Ubuntu whose C library is new enough for the prebuilt ONNX Runtime.
+    runs-on: ubuntu-24.04
+    # whisper.cpp otherwise tunes itself to the build machine and crashes on older processors.
+    # These are what every x86_64 processor with AVX2 has.
+    env:
+      GGML_NATIVE: "OFF"
+      GGML_SSE42: "ON"
+      GGML_AVX: "ON"
+      GGML_AVX2: "ON"
+      GGML_BMI2: "ON"
+      GGML_F16C: "ON"
+      GGML_FMA: "ON"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y cmake libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libpulse-dev patchelf rpm xdg-utils gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+
+      - name: Cache tauri-cli
+        id: tauri-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: tauri-cli-2.11-${{ runner.os }}-${{ runner.arch }}
+      - name: Install tauri-cli
+        if: steps.tauri-cli.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "~2.11" --locked
+
+      - name: Detect the updater key
+        id: detect
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "updater=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updater=false" >> "$GITHUB_OUTPUT"
+            echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/no-updater.json"
+          fi
+
+      - name: Build and add to the draft release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tauriScript: cargo tauri
+          tagName: ${{ github.ref_name }}
+          releaseDraft: true
+          includeUpdaterJson: ${{ steps.detect.outputs.updater }}
+          args: >-
+            --bundles deb,rpm,appimage
+            ${{ steps.detect.outputs.updater != 'true' && format('--config {0}/no-updater.json', runner.temp) || '' }}
+
+      - name: Checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd target/release/bundle
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"
+          sha256sum deb/*.deb rpm/*.rpm appimage/*.AppImage | sed 's#  [a-z]*/#  #' >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
