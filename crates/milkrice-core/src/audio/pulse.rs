@@ -163,7 +163,8 @@ impl Capture {
             if !self.forward(tx)? {
                 return Ok(());
             }
-            if checked.elapsed() > FOLLOW_EVERY {
+            // The stream ends with its device; often another one has already taken over.
+            if checked.elapsed() > FOLLOW_EVERY || self.stream.get_state() != State::Ready {
                 self.follow_default()?;
                 checked = Instant::now();
             }
@@ -174,7 +175,7 @@ impl Capture {
     /// Hand on what has arrived; false once the session has gone.
     fn forward(&mut self, tx: &Sender<AudioFrame>) -> Result<bool> {
         if self.stream.get_state() != State::Ready {
-            bail!("the audio device went away");
+            return Ok(true);
         }
         let source = self.listen.source();
         let mut mono = Vec::new();
@@ -194,10 +195,11 @@ impl Capture {
         Ok(open)
     }
 
-    /// Move to the new default device when it changed. A chosen microphone stays chosen.
+    /// Move to the new default device when it changed, or when the current one is gone. A chosen
+    /// microphone stays chosen.
     fn follow_default(&mut self) -> Result<()> {
         let device = self.listen.pick(&self.server.devices()?)?;
-        if device != self.device {
+        if device != self.device || self.stream.get_state() != State::Ready {
             log::info!("{:?} capture moves from '{}' to '{device}'", self.listen.source(), self.device);
             self.stream = record(&mut self.server, &device, self.listen.source())?;
             self.device = device;
@@ -212,13 +214,16 @@ fn record(server: &mut Server, device: &str, source: AudioSource) -> Result<Stre
         AudioSource::System => ("Call audio", "milkrice-calls"),
     };
     let mut props = Proplist::new().context("creating a property list")?;
-    // PulseAudio remembers a device per app. Without a key each, moving one of the two streams
-    // in a volume panel would also move the other the next time.
+    // The server remembers volume and mute per app. Without a key each, muting one of the two
+    // streams in a volume panel would also mute the other the next time.
     let _ = props.set_str("module-stream-restore.id", key);
     let spec = Spec { format: Format::FLOAT32NE, channels: 1, rate: RECORD_RATE };
     let mut stream = Stream::new_with_proplist(&mut server.context, title, &spec, None, &mut props).context("creating the audio stream")?;
     let attr = BufferAttr { maxlength: u32::MAX, tlength: u32::MAX, prebuf: u32::MAX, minreq: u32::MAX, fragsize: RECORD_RATE / 20 * SAMPLE as u32 };
-    stream.connect_record(Some(device), Some(&attr), FlagSet::ADJUST_LATENCY).context("opening the audio device")?;
+    // When a microphone is unplugged the server would move its stream to whatever is left, which
+    // can be the call audio: the others' words would be written down as yours.
+    let flags = FlagSet::ADJUST_LATENCY | FlagSet::DONT_MOVE;
+    stream.connect_record(Some(device), Some(&attr), flags).context("opening the audio device")?;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match stream.get_state() {

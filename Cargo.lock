@@ -3044,6 +3044,7 @@ dependencies = [
  "rubato",
  "rusqlite",
  "rustfft",
+ "rustix",
  "screencapturekit",
  "serde",
  "serde_json",

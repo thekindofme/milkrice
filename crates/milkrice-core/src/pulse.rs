@@ -1,8 +1,7 @@
 //! The Linux sound server, through the PulseAudio client library. PipeWire answers the same
 //! protocol, so this one path covers both.
 //!
-//! Every call opens its own short connection and has a deadline, so a hung sound server can't
-//! hang Milkrice.
+//! Every request has a deadline, so a hung sound server can't hang Milkrice.
 use anyhow::{bail, Context as _, Result};
 use libpulse_binding as pa;
 use pa::callbacks::ListResult;
@@ -103,7 +102,7 @@ impl Server {
         });
         self.wait(|| defaults.borrow().is_some() && sinks.done() && sources.done())?;
         let (default_input, default_output) = defaults.take().unwrap_or_default();
-        Ok(Devices { default_input, default_output, inputs: distinct(sources.take()), outputs: sinks.take() })
+        Ok(Devices { default_input, default_output, inputs: distinct(sources.take()?), outputs: sinks.take()? })
     }
 
     /// Who is using sound right now.
@@ -125,10 +124,10 @@ impl Server {
         let list = playing.clone();
         let _playing = intro.get_sink_input_info_list(move |r| list.add(r, |i| (!i.corked).then_some(())));
         self.wait(|| monitors.done() && recording.done() && playing.done())?;
-        let monitors = monitors.take();
+        let monitors = monitors.take()?;
         Ok(Streams {
-            mic_users: recording.take().into_iter().filter(|(source, _)| !monitors.contains(source)).map(|(_, ids)| ids).collect(),
-            playing: !playing.take().is_empty(),
+            mic_users: recording.take()?.into_iter().filter(|(source, _)| !monitors.contains(source)).map(|(_, ids)| ids).collect(),
+            playing: !playing.take()?.is_empty(),
         })
     }
 }
@@ -175,27 +174,37 @@ pub struct Streams {
 /// Collects the answers of a list request.
 struct Listing<T> {
     items: RefCell<Vec<T>>,
-    done: Cell<bool>,
+    /// How the list ended, once it has.
+    end: Cell<Option<ListEnd>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ListEnd {
+    Complete,
+    Failed,
 }
 
 impl<T> Listing<T> {
     fn new() -> Rc<Self> {
-        Rc::new(Self { items: RefCell::default(), done: Cell::new(false) })
+        Rc::new(Self { items: RefCell::default(), end: Cell::new(None) })
     }
 
     fn add<I>(&self, answer: ListResult<&I>, pick: impl FnOnce(&I) -> Option<T>) {
         match answer {
             ListResult::Item(i) => self.items.borrow_mut().extend(pick(i)),
-            ListResult::End | ListResult::Error => self.done.set(true),
+            ListResult::End => self.end.set(Some(ListEnd::Complete)),
+            ListResult::Error => self.end.set(Some(ListEnd::Failed)),
         }
     }
 
     fn done(&self) -> bool {
-        self.done.get()
+        self.end.get().is_some()
     }
 
-    fn take(&self) -> Vec<T> {
-        self.items.take()
+    /// A list that broke off is an error: read as "nothing there", it would end a recording.
+    fn take(&self) -> Result<Vec<T>> {
+        anyhow::ensure!(self.end.get() == Some(ListEnd::Complete), "the sound server couldn't list its devices");
+        Ok(self.items.take())
     }
 }
 
@@ -231,6 +240,18 @@ mod tests {
         let out = distinct(vec![input("usb-1", "Headset"), input("usb-2", "Headset"), input("pci", "Built-in")]);
         let labels: Vec<&str> = out.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["Headset (usb-1)", "Headset (usb-2)", "Built-in"]);
+    }
+
+    #[test]
+    fn a_list_that_breaks_off_is_an_error_not_a_short_list() {
+        let list = Listing::new();
+        list.add(ListResult::Item(&1), |i| Some(*i));
+        list.add(ListResult::End, |i: &i32| Some(*i));
+        assert_eq!(list.take().unwrap(), [1]);
+        let broken = Listing::new();
+        broken.add(ListResult::Item(&1), |i| Some(*i));
+        broken.add(ListResult::Error, |i: &i32| Some(*i));
+        assert!(broken.done() && broken.take().is_err());
     }
 
     #[test]

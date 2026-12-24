@@ -1998,13 +1998,18 @@ function wireEvents() {
   listen("open-meeting", (p) => { loadMeetings(); openMeeting(p.id, "notes").catch(fail); });
   listen("meeting-updated", (p) => { loadMeetings(); loadFolders(); if (p.id === S.meetingId) refreshDetail(); });
   listen("busy", (p) => { if (S.detail && p.id === S.meetingId) { S.detail.busy = p.what; const bz = $("#busyBox"); if (bz) bz.innerHTML = busyHtml(S.detail); const rg = $("#regen"); if (rg) rg.disabled = !!p.what; } });
-  listen("warning", (m) => {
-    if (/participants' audio|Screen Recording/i.test(m)) { S.sysWarn = "system"; renderSysWarn(); return; }
-    if (/^MIC_(SILENT|QUIET)/.test(m)) { diagnoseMic(/^MIC_SILENT/.test(m) ? "silent" : "quiet"); return; }
-    const lost = /^CAPTURE_LOST:(mic|system)/.exec(m), back = /^CAPTURE_RESTORED:(mic|system)/.exec(m);
-    if (lost) { toast(lost[1] === "mic" ? "Lost the microphone. Reconnecting…" : "Lost call audio. Reconnecting…", 8000); return; }
-    if (back) { toast(back[1] === "mic" ? "Microphone is back" : "Call audio is back"); return; }
-    toast(m, 5000);
+  listen("warning", (m) => toast(m, 5000));
+  listen("capture", ({ kind, source }) => {
+    if (kind === "mic_silent") diagnoseMic("silent");
+    else if (kind === "mic_quiet") diagnoseMic("quiet");
+    else if (kind === "no_call_audio") {
+      if (S.perms?.system_audio !== "granted") { S.sysWarn = "system"; renderSysWarn(); }
+      else toast("Can't hear the other people on the call. Still trying…", 8000);
+    } else if (kind === "lost") toast(source === "mic" ? "Lost the microphone. Reconnecting…" : "Lost call audio. Reconnecting…", 8000);
+    else if (kind === "restored") {
+      toast(source === "mic" ? "Microphone is back" : "Call audio is back");
+      if (source === "system" && S.sysWarn === "system") { S.sysWarn = false; renderSysWarn(); }
+    }
   });
   listen("events-updated", () => loadEvents());
   listen("sync-status", () => { if (S.view === "settings") loadSync(); });

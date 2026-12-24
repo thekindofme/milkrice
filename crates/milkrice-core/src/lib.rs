@@ -4,6 +4,7 @@ pub mod agents_install;
 pub mod audio;
 pub mod audio_rec;
 pub mod calendar;
+mod capture_watch;
 pub mod catalog;
 pub mod detect;
 pub mod folders;

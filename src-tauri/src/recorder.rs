@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use milkrice_core::diarize::{SpeakerClusterer, SpeakerEmbedder};
 use milkrice_core::llm;
-use milkrice_core::session::{Session, SessionConfig, SessionSink};
+use milkrice_core::session::{CaptureEvent, Session, SessionConfig, SessionSink};
 use milkrice_core::store::Meeting;
 use milkrice_core::stt::Transcriber;
 use milkrice_core::{catalog, models, CalEvent, Segment};
@@ -91,7 +91,7 @@ impl SessionSink for Sink {
         let state = self.app.state::<AppState>();
         match state.store.add_segment(&self.meeting_id, &seg) {
             Ok(id) => seg.id = id,
-            Err(e) => log::error!("saving segment: {e}"),
+            Err(e) => self.warning(&format!("Couldn't save the last line of the transcript: {e}")),
         }
         let _ = self.app.emit("segment", json!({"meeting_id": self.meeting_id, "segment": seg}));
     }
@@ -101,6 +101,13 @@ impl SessionSink for Sink {
     fn warning(&self, msg: &str) {
         log::warn!("{msg}");
         let _ = self.app.emit("warning", msg);
+    }
+    fn capture(&self, event: CaptureEvent) {
+        let _ = self.app.emit("capture", event);
+        if matches!(event, CaptureEvent::Restored { .. }) {
+            // Call audio may only now have started, which the window shows.
+            emit_rec_state(&self.app);
+        }
     }
 }
 
@@ -245,7 +252,7 @@ pub fn emit_rec_state(app: &AppHandle) {
             "meeting_id": r.meeting_id,
             "paused": r.session.is_paused(),
             "elapsed_ms": r.offset_ms + r.session.elapsed_ms(),
-            "system_audio": r.session.system_active,
+            "system_audio": r.session.system_active(),
             "event_end": r.event_end,
             "auto": state.auto_recording.lock().as_deref() == Some(r.meeting_id.as_str()),
         }),
@@ -305,7 +312,7 @@ fn start_locked(app: &AppHandle, meeting_id: &str, event_end: Option<DateTime<Ut
     let session = match std::env::var("MILKRICE_TEST_AUDIO") {
         Ok(dir) => {
             let (rx, handle) = test_audio_source(dir.into())?;
-            Session::from_frames_with(cfg, rx, vec![handle], engine, embedder, sink)?
+            Session::from_frames(cfg, rx, Some(handle), engine, embedder, sink)?
         }
         Err(_) => Session::start(cfg, engine, embedder, sink)?,
     };
@@ -595,7 +602,7 @@ pub fn selftest(app: AppHandle, dir: std::path::PathBuf) {
             let (tx, rx) = milkrice_core::bounded(64);
             let last_speech = Arc::new(Mutex::new(Instant::now()));
             let sink = Arc::new(Sink { app: app.clone(), meeting_id: m.id.clone(), last_speech });
-            let session = Session::from_frames(SessionConfig::default(), rx, engine, embedder, sink)?;
+            let session = Session::from_frames(SessionConfig::default(), rx, None, engine, embedder, sink)?;
             state.store.mark_started(&m.id)?;
             for i in (0..mic.len().max(sys.len())).step_by(1600) {
                 for (src, b) in [(milkrice_core::AudioSource::Mic, &mic), (milkrice_core::AudioSource::System, &sys)] {

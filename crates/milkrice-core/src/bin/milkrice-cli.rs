@@ -3,7 +3,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use milkrice_core::diarize::SpeakerEmbedder;
 use milkrice_core::llm::{self, Provider};
-use milkrice_core::session::{Session, SessionConfig, SessionSink};
+use milkrice_core::session::{CaptureEvent, Session, SessionConfig, SessionSink};
 use milkrice_core::store::Meeting;
 use milkrice_core::stt::Transcriber;
 use milkrice_core::{catalog, models, AudioFrame, AudioSource, Attendee, Segment};
@@ -63,6 +63,9 @@ impl SessionSink for PrintSink {
     fn warning(&self, msg: &str) {
         eprintln!("  warning: {msg}");
     }
+    fn capture(&self, event: CaptureEvent) {
+        eprintln!("  {event:?}");
+    }
 }
 
 fn simulate(model: &str, mic: &Path, system: &Path, provider: Option<Provider>) -> Result<()> {
@@ -82,7 +85,7 @@ fn simulate(model: &str, mic: &Path, system: &Path, provider: Option<Provider>) 
     let audio_secs = mic_s.len().max(sys_s.len()) as f32 / 16_000.0;
     let (tx, rx) = crossbeam_channel::bounded::<AudioFrame>(64);
     let sink = Arc::new(PrintSink { segs: Mutex::new(vec![]), t0: Instant::now() });
-    let session = Session::from_frames(SessionConfig::default(), rx, engine, embedder, sink.clone())?;
+    let session = Session::from_frames(SessionConfig::default(), rx, None, engine, embedder, sink.clone())?;
     // Interleave 100 ms blocks of both streams, as live capture would.
     let n = mic_s.len().max(sys_s.len());
     let t = Instant::now();
