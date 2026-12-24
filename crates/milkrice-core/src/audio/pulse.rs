@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// How often to look for a new default device (headphones plugged in).
 const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+/// While devices change over there can be none for a moment.
+const CHANGEOVER: Duration = Duration::from_secs(1);
 const SAMPLE: usize = std::mem::size_of::<f32>();
 
 pub fn list_input_devices() -> Vec<String> {
@@ -158,6 +160,7 @@ impl Capture {
 
     fn run(&mut self, tx: &Sender<AudioFrame>, stop: &AtomicBool) -> Result<()> {
         let mut checked = Instant::now();
+        let mut without_device = None;
         while !stop.load(Ordering::Relaxed) {
             self.server.step(Duration::from_millis(50))?;
             if !self.forward(tx)? {
@@ -165,8 +168,14 @@ impl Capture {
             }
             // The stream ends with its device; often another one has already taken over.
             if checked.elapsed() > FOLLOW_EVERY || self.stream.get_state() != State::Ready {
-                self.follow_default()?;
-                checked = Instant::now();
+                match self.follow_default() {
+                    Ok(()) => {
+                        checked = Instant::now();
+                        without_device = None;
+                    }
+                    Err(e) if without_device.get_or_insert_with(Instant::now).elapsed() > CHANGEOVER => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
         Ok(())
