@@ -559,3 +559,10 @@ body:has(#devPop) #sysWarn { display: none; }
 .hid-row small { font-size: 12px; color: var(--ink-3); }
 #hiddenEvs .row { border-bottom: 0; padding-bottom: 8px; }
 .hid-list { margin: 0 0 12px; border: 1px solid var(--line); border-radius: var(--radius); padding: 4px; }
+
+/* Without a working graphics driver (a virtual machine, some NVIDIA setups) WebKitGTK draws every
+   frame on the processor, and a recording runs for hours. So these two change now and then
+   instead of 60 times a second. */
+.linux .rec-dot { animation: blink 2s steps(1) infinite; }
+@keyframes blink { 0% { box-shadow: 0 0 0 3px var(--ember-soft); } 50% { box-shadow: none; } }
+.linux .meter b { transition: none; }
