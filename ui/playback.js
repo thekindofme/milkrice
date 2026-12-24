@@ -53,6 +53,15 @@ function timelineMs(d) {
   return Math.max(end, 1000);
 }
 
+// Brings the audio bar up to date with a transcript that grew, without replacing it.
+function updateAudioBar(d) {
+  const len = $("#audioLen");
+  if (!len) return;
+  len.textContent = fmtTs(timelineMs(d));
+  $("#tlLegend").innerHTML = timelineLegendHtml(d);
+  drawTimeline();
+}
+
 // Where the player is, on the meeting timeline.
 function playerMs() {
   const parts = S.detail?.audio || [];
@@ -283,7 +292,6 @@ function bindAudio() {
     else if (player.el.paused) { if (S.rec.recording) return playAt(playerMs(), { lead: 0 }); player.token++; playQuietly(); }
     else { player.token++; player.el.pause(); }
   };
-  document.querySelectorAll("[data-play]").forEach((b) => (b.onclick = () => playAt(Number(b.dataset.play))));
   bindTimeline();
   $("#audioDelete").onclick = async () => {
     if (!confirm("Delete this meeting's recording? The transcript and notes stay.")) return;

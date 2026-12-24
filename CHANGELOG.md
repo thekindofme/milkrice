@@ -10,6 +10,7 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 - Fix: quitting right after "Stop" could lose the last lines and the kept audio
 - Fix: a crash of the window's page left it frozen until Milkrice was restarted
 - The recording timer counts every second
+- The transcript stays quick during long recordings: a new line is added on its own instead of redrawing every line, and text you have selected stays selected
 
 ## 0.1.1 (2026-12-21)
 
