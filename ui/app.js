@@ -1280,7 +1280,7 @@ function dockHtml() {
   if (r.recording) {
     return `<div class="dock recording">
       <span class="rec-live" title="${r.auto ? "Recording automatically (auto-record)" : "Recording"}"><span class="rec-dot"></span>REC${r.auto ? `<small>auto</small>` : ""}</span>
-      <span class="timer" id="dockTimer">${fmtDur(r.elapsed_ms || 0)}</span>
+      <span class="timer" id="dockTimer">${fmtDur(recordedMs())}</span>
       <button class="rec" id="dockStop" title="Stop recording">${ICON.stop}<span>Stop</span></button>
       ${deviceChipHtml(true)}
       ${recHere && here ? `<label class="ask">${ICON.spark}<input id="askInput" placeholder="Ask about this meeting…" /></label>
@@ -1314,6 +1314,8 @@ function shortDevice(name) {
   const n = name.replace(/\s*Microphone$/i, " mic").replace(/^MacBook (Air|Pro)/, "MacBook");
   return n.length > 22 ? n.slice(0, 21) + "…" : n;
 }
+// The app reports the recorded time every few seconds; count on from there in between.
+const recordedMs = () => (S.rec.elapsed_ms || 0) + (S.rec.recording && !S.rec.paused ? performance.now() - S.recAt : 0);
 const BARS = (n, id, cls) => `<span class="meter ${cls}" ${id ? `id="${id}"` : ""}>${Array.from({ length: n }, () => "<b></b>").join("")}</span>`;
 function deviceChipHtml(recording) {
   const sys = S.rec.system_audio;
@@ -1987,10 +1989,11 @@ function wireEvents() {
     // recording would put it in the transcript as "the others".
     if (r.recording && !S.rec.recording && player.meeting) stopPlayer();
     S.rec = r;
+    S.recAt = performance.now();
     if (finishing) toast("Recording stopped");
     if (changed) { render(true); renderSidebar(); renderSysWarn(); if (!r.recording) { S.sysWarn = false; loadMeetings(); } }
-    else { const t = $("#dockTimer"); if (t) t.textContent = fmtDur(r.elapsed_ms || 0); }
   });
+  setInterval(() => { const t = $("#dockTimer"); if (t) t.textContent = fmtDur(recordedMs()); }, 1000);
   listen("prompt", (p) => { S.prompt = p; renderBanner(); });
   listen("auto-recording", (p) => { S.autoTitle = p.title; S.autoHidden = null; renderBanner(); });
   // Changed outside the window (e.g. "Turn off auto-record" in the menu bar or tray).

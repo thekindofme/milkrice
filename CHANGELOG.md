@@ -5,6 +5,11 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 ## Unreleased
 
 - Milkrice for Linux (x86_64): the same app, with Linux's own audio capture (PipeWire or PulseAudio), calendars (Evolution Data Server), keyring, tray, notifications and packages (.deb, .rpm, AppImage)
+- A meeting being recorded survives more: a sound server that restarts, a microphone that is unplugged, a full disk (the kept audio stops first, the transcript goes on), logging out, and a crash or power cut, after which the kept audio is finished at the next launch
+- Fix: what was said after a gap in the call audio got too early a time in the transcript, out of order with your side
+- Fix: quitting right after "Stop" could lose the last lines and the kept audio
+- Fix: a crash of the window's page left it frozen until Milkrice was restarted
+- The recording timer counts every second
 
 ## 0.1.1 (2026-12-21)
 
