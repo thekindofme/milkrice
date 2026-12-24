@@ -982,6 +982,23 @@ function redrawTranscript(d) {
   bindAudio();
 }
 
+// Draws the line that just arrived at segments[i] and leaves the rest alone: a long meeting has
+// well over a thousand lines, and replacing them also drops whatever text is selected.
+function insertLine(d, i) {
+  const tr = $("#transcriptBox");
+  if (!tr || lineEditing()) return;
+  const lines = tr.getElementsByClassName("line");
+  // The first line replaces the placeholder, and lines held back by an edit aren't drawn yet.
+  if (d.segments.length === 1 || lines.length !== d.segments.length - 1) return redrawTranscript(d);
+  if (i) lines[i - 1].insertAdjacentHTML("afterend", lineHtml(d, i));
+  else lines[0].insertAdjacentHTML("beforebegin", lineHtml(d, i));
+  // Whether a line repeats the time and speaker depends on the line before it.
+  if (i + 1 < d.segments.length) lines[i + 1].outerHTML = lineHtml(d, i + 1);
+  const sp = $("#speakersBox"), key = d.segments[i].speaker;
+  if (sp && !sp.querySelector(`[data-speaker="${CSS.escape(key)}"]`)) sp.innerHTML = speakersHtml(d);
+  updateAudioBar(d);
+}
+
 function editLine(el) {
   if (el.isContentEditable) return;
   const seg = S.detail?.segments.find((x) => x.id === Number(el.dataset.seg));
@@ -1008,15 +1025,25 @@ async function identifySpeakers() {
 function bindTranscript() {
   const v = $("#view");
   v.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-speaker], #idSpeakers");
+    const t = e.target.closest("[data-speaker], [data-play], #idSpeakers");
     if (!t) return;
     if (t.dataset.speaker) renameSpeaker(t.dataset.speaker);
+    else if (t.dataset.play) playAt(Number(t.dataset.play));
     else identifySpeakers();
   });
   v.addEventListener("dblclick", (e) => {
     const el = e.target.closest("[data-seg]");
     if (el) editLine(el);
   });
+}
+
+function lineHtml(d, i) {
+  const s = d.segments[i], prev = d.segments[i - 1];
+  const same = prev && prev.speaker === s.speaker && s.start_ms - prev.end_ms < 4000;
+  const playable = (d.audio || []).length > 0;
+  return `<div class="line ${s.speaker === "me" ? "me" : ""}"><div class="ts">${same ? "" : playable ? `<button class="ts-play" data-play="${s.start_ms}" title="Play from here">${fmtTs(s.start_ms)}</button>` : fmtTs(s.start_ms)}</div><div>
+      ${same ? "" : `<button class="who ${isGuessed(s.speaker, d.meeting) ? "guessed" : ""}" data-speaker="${esc(s.speaker)}" ${isGuessed(s.speaker, d.meeting) ? `title="${GUESS_TIP}"` : ""}><i style="background:${speakerColor(s.speaker)}"></i><span class="nm">${esc(speakerName(s.speaker, d.meeting))}</span>${isGuessed(s.speaker, d.meeting) ? '<span class="q">?</span>' : ""}</button>`}
+      <div class="tx" data-seg="${s.id}">${esc(s.text)}</div></div></div>`;
 }
 
 function transcriptHtml(d) {
@@ -1026,15 +1053,8 @@ function transcriptHtml(d) {
       ? `<div class="live-cue"><img class="illus" src="img/listening.jpg" alt="">Listening… lines appear here as people speak.</div>`
       : `<p class="hint">No transcript yet.</p>`;
   }
-  let h = audioBarHtml(d), prev = null;
-  const playable = (d.audio || []).length > 0;
-  for (const s of d.segments) {
-    const same = prev && prev.speaker === s.speaker && s.start_ms - prev.end_ms < 4000;
-    h += `<div class="line ${s.speaker === "me" ? "me" : ""}"><div class="ts">${same ? "" : playable ? `<button class="ts-play" data-play="${s.start_ms}" title="Play from here">${fmtTs(s.start_ms)}</button>` : fmtTs(s.start_ms)}</div><div>
-      ${same ? "" : `<button class="who ${isGuessed(s.speaker, d.meeting) ? "guessed" : ""}" data-speaker="${esc(s.speaker)}" ${isGuessed(s.speaker, d.meeting) ? `title="${GUESS_TIP}"` : ""}><i style="background:${speakerColor(s.speaker)}"></i><span class="nm">${esc(speakerName(s.speaker, d.meeting))}</span>${isGuessed(s.speaker, d.meeting) ? '<span class="q">?</span>' : ""}</button>`}
-      <div class="tx" data-seg="${s.id}">${esc(s.text)}</div></div></div>`;
-    prev = s;
-  }
+  let h = audioBarHtml(d);
+  for (let i = 0; i < d.segments.length; i++) h += lineHtml(d, i);
   if (isRec) h += `<div class="live-cue"><span class="rec-dot"></span>Listening…</div>`;
   return h;
 }
@@ -1968,15 +1988,17 @@ function wireEvents() {
       // Mic lines are held briefly for echo checks, so arrivals can be out of order.
       const segs = S.detail.segments;
       // A refresh that ran since this line was sent may already have loaded it.
-      if (!segs.some((x) => x.id === p.segment.id)) {
-        let i = segs.length;
+      const known = segs.some((x) => x.id === p.segment.id);
+      let i = segs.length;
+      if (!known) {
         while (i > 0 && segs[i - 1].start_ms > p.segment.start_ms) i--;
         segs.splice(i, 0, p.segment);
       }
       if (S.tab === "transcript") {
         const v = $("#view");
         const atBottom = v.scrollHeight - v.scrollTop - v.clientHeight < 120;
-        redrawTranscript(S.detail);
+        if (known) redrawTranscript(S.detail);
+        else insertLine(S.detail, i);
         if (atBottom) v.scrollTop = v.scrollHeight;
       }
     }
