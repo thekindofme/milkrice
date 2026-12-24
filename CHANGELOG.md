@@ -5,6 +5,8 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 ## Unreleased
 
 - The transcript stays quick during long recordings: a new line is added on its own instead of redrawing every line, and text you have selected stays selected
+- Fix: a meeting deleted on the iPhone left its kept audio on the Mac
+- Fix: an edit or deletion from the iPhone could reach a meeting while the Mac was still recording it, replacing the live transcript; it now waits until the recording stops
 
 ## 0.1.1 (2026-12-21)
 

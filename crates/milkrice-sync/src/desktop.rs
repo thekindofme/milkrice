@@ -282,6 +282,10 @@ fn apply(store: &Store, id: &str, changes: &BTreeMap<String, Value>, merged: &Re
     let s = |k: &str| merged.fields.get(k).and_then(|x| x.v.as_str()).unwrap_or("").to_string();
     if merged.fields.get("deleted").and_then(|x| x.v.as_bool()) == Some(true) {
         if store.get_meeting(id)?.is_some() {
+            // Audio is only ever kept under a valid id; an error for another would stop every pass.
+            if milkrice_core::audio_rec::valid_id(id) {
+                milkrice_core::audio_rec::delete_recordings(id)?;
+            }
             store.delete_meeting(id)?;
         }
         return Ok(());
@@ -359,12 +363,7 @@ pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassRepor
         st = SyncState { clock: Clock::new(&cfg.device_id), ..Default::default() };
     }
     let (remote, problems) = vault.read_records(&cfg.device_id)?;
-    let mut ids: Vec<String> = store
-        .list_meetings(None, 100_000)?
-        .into_iter()
-        .filter(|m| m.status != "recording")
-        .map(|m| m.id)
-        .collect();
+    let mut ids: Vec<String> = store.list_meetings(None, 100_000)?.into_iter().map(|m| m.id).collect();
     ids.extend(remote.keys().cloned());
     ids.extend(st.meetings.keys().cloned());
     ids.sort();
@@ -377,8 +376,14 @@ pub fn sync_pass(cfg: &Config, vault: &Vault, store: &Store) -> Result<PassRepor
             report.problems.push(format!("meeting {id:?} has an id that can't be synced; skipped"));
             continue;
         }
+        let here = store.get_meeting(&id)?;
+        // Another device's edit would replace the transcript, or delete the meeting, under the
+        // recorder. It is picked up on the first pass after the recording stops.
+        if here.as_ref().is_some_and(|m| m.status == "recording") {
+            continue;
+        }
+        let here_before = here.is_some();
         let known = st.meetings.get(&id).cloned();
-        let here_before = store.get_meeting(&id)?.is_some();
         let local = match local_fields(store, &id, known.as_ref(), st.origins.get(&id).map(|s| s.as_str()), st.modes.get(&id).map(|s| s.as_str()))? {
             Some(f) => f,
             // Known before but gone now: deleted on this Mac (unless it was already a tombstone).
