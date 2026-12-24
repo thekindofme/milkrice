@@ -1,5 +1,6 @@
-//! macOS privacy permissions Milkrice needs, with status checks, native prompts and deep links
-//! straight to the right System Settings pane.
+//! What Milkrice needs access to, with status checks, prompts and the right settings to open.
+//! macOS guards each with a privacy permission. Linux doesn't: sound works when there is a sound
+//! server, and the calendar is Milkrice's own switch, off until the user allows it.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,9 +21,10 @@ pub enum Permission {
     Calendar,
 }
 
+#[cfg(target_os = "macos")]
 impl Permission {
     /// Deep link to the matching Privacy & Security pane.
-    pub fn settings_url(self) -> &'static str {
+    fn settings_url(self) -> &'static str {
         match self {
             Permission::Microphone => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
             Permission::SystemAudio => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
@@ -37,6 +39,8 @@ pub fn status(p: Permission) -> PermStatus {
         Permission::SystemAudio => {
             if crate::audio::system_audio_permitted() {
                 PermStatus::Granted
+            } else if cfg!(target_os = "linux") {
+                PermStatus::Denied
             } else {
                 // macOS can't tell "never asked" from "denied" for screen capture.
                 PermStatus::NotDetermined
@@ -52,7 +56,7 @@ pub fn status(p: Permission) -> PermStatus {
     }
 }
 
-/// Show the native prompt if macOS still allows it; returns the status afterwards.
+/// Show the native prompt if there is one and it can still be shown; returns the status afterwards.
 /// Blocks until the user answers (call from a worker thread).
 pub fn request(p: Permission) -> PermStatus {
     match p {
@@ -71,7 +75,26 @@ pub fn request(p: Permission) -> PermStatus {
     status(p)
 }
 
+/// Open the settings where the user can fix access.
+#[cfg(not(target_os = "macos"))]
+pub fn open_settings(p: Permission) -> std::io::Result<()> {
+    if p == Permission::Calendar {
+        return Ok(()); // Milkrice's own switch, not a system setting
+    }
+    // Whichever sound settings this desktop has.
+    let panels: [(&str, &[&str]); 4] =
+        [("gnome-control-center", &["sound"]), ("systemsettings", &["kcm_pulseaudio"]), ("cinnamon-settings", &["sound"]), ("pavucontrol", &[])];
+    for (program, args) in panels {
+        match std::process::Command::new(program).args(args).spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            started => return started.map(|_| ()),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Couldn't find this desktop's sound settings"))
+}
+
 /// Open System Settings at the right pane.
+#[cfg(target_os = "macos")]
 pub fn open_settings(p: Permission) -> std::io::Result<()> {
     std::process::Command::new("/usr/bin/open").arg(p.settings_url()).spawn().map(|_| ())
 }
@@ -128,7 +151,11 @@ use mac::{mic_status, request_mic};
 
 #[cfg(not(target_os = "macos"))]
 fn mic_status() -> PermStatus {
-    PermStatus::Unsupported
+    if crate::audio::system_audio_permitted() {
+        PermStatus::Granted
+    } else {
+        PermStatus::Denied
+    }
 }
 #[cfg(not(target_os = "macos"))]
 fn request_mic() {}

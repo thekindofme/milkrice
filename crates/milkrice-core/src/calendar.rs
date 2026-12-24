@@ -1,5 +1,6 @@
-//! Local calendar access via EventKit (reads every account synced into macOS Calendar —
-//! iCloud, Google, Exchange — with no network or sign-in).
+//! Local calendar access, with no network or sign-in: every account synced into macOS Calendar
+//! (iCloud, Google, Exchange) via EventKit, or on Linux every account GNOME's calendar service
+//! holds (Online Accounts, Evolution).
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,7 +13,7 @@ pub enum CalendarAuth {
     Unsupported,
 }
 
-pub use imp::{auth_status, events_between, request_access};
+pub use imp::{auth_status, events_between, request_access, revoke_access};
 
 /// Find the first supported video-meeting link (Zoom, Meet, Teams, Webex, Whereby, Around) in `text`.
 pub fn find_meeting_url(text: &str) -> Option<String> {
@@ -283,6 +284,10 @@ mod imp {
         }
     }
 
+    pub fn revoke_access() -> Result<()> {
+        anyhow::bail!("Turn calendar access off in System Settings › Privacy & Security › Calendars")
+    }
+
     pub fn events_between(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<CalEvent>> {
         if auth_status() != CalendarAuth::Authorized {
             return Err(anyhow!("calendar access not authorized"));
@@ -303,19 +308,5 @@ mod imp {
 }
 
 #[cfg(not(target_os = "macos"))]
-mod imp {
-    use super::CalendarAuth;
-    use crate::types::CalEvent;
-    use anyhow::Result;
-    use chrono::{DateTime, Utc};
-
-    pub fn auth_status() -> CalendarAuth {
-        CalendarAuth::Unsupported
-    }
-    pub fn request_access() -> Result<bool> {
-        Ok(false)
-    }
-    pub fn events_between(_s: DateTime<Utc>, _e: DateTime<Utc>) -> Result<Vec<CalEvent>> {
-        Ok(Vec::new())
-    }
-}
+#[path = "calendar/linux.rs"]
+mod imp;

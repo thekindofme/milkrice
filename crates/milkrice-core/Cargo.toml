@@ -27,13 +27,13 @@ chrono-tz = "0.10"
 transcribe-rs = { version = "0.3.12", features = ["onnx", "whisper-cpp"] }
 ort = { version = "=2.0.0-rc.12", features = ["ndarray"] }
 rustfft = "6"
-cpal = "0.16"
 rubato = "0.16"
 aec3 = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Metal acceleration for Whisper. Kept macOS-only so the crate also builds (and its tests run) on Linux.
 transcribe-rs = { version = "0.3.12", features = ["whisper-metal"] }
+cpal = "0.16"
 rtrb = "0.3"
 screencapturekit = "11"
 objc2 = "0.6"
@@ -42,6 +42,12 @@ objc2-event-kit = { version = "0.3", features = ["EKEventStore", "EKEvent", "EKC
 objc2-app-kit = { version = "0.3", features = ["NSRunningApplication", "NSWorkspace", "NSColor", "NSColorSpace"] }
 objc2-core-audio = "0.3"
 block2 = "0.6"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libpulse-binding = "2.30"
+ogg = "0.9"
+opus = "0.4"
+zbus = "5"
 
 [[bin]]
 name = "milkrice-cli"
