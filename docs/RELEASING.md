@@ -15,7 +15,7 @@ Without the Apple secrets the build still works but is unsigned, and the release
 
 1. Pick the version (semver). Update it in **all** of: `src-tauri/tauri.conf.json` (`version`), `Cargo.toml` (`[workspace.package] version`) and `.claude-plugin/plugin.json` (`version`; Claude Code plugin users only get updates when it changes). Run `cargo build` so `Cargo.lock` follows.
 2. In `CHANGELOG.md`, rename the Unreleased heading to the version and date, and add a fresh Unreleased section.
-3. Commit, push to `main` and wait for CI to pass.
+3. Check that every speech model still downloads (publishers do remove files): `cargo test -p milkrice-core pinned_file -- --ignored`. Then commit, push to `main` and wait for CI to pass.
 4. Tag and push:
    ```bash
    git tag v0.1.0

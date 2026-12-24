@@ -71,29 +71,31 @@ const WHISPER_99: &[&str] = &[
     "ba", "jw", "su",
 ];
 
+// istupakov's repos are pinned by tag, not commit: the publisher rewrote their history and the old
+// commits stopped resolving. The tag holds the files these engines load; `main` has newer exports.
 const F_PARAKEET_V3: &[ModelFile] = &[
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 652183999, sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/decoder_joint-model.int8.onnx", name: "decoder_joint-model.int8.onnx", size: 18202004, sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/vocab.txt", name: "vocab.txt", size: 93939, sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 652183999, sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13/decoder_joint-model.int8.onnx", name: "decoder_joint-model.int8.onnx", size: 18202004, sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13/vocab.txt", name: "vocab.txt", size: 93939, sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d" },
 ];
 const F_PARAKEET_V2: &[ModelFile] = &[
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 652184014, sha256: "3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85/decoder_joint-model.int8.onnx", name: "decoder_joint-model.int8.onnx", size: 8998286, sha256: "a449f49acd68979d418651dd2dcb737cc0f1bf0225e009e29ee326354edbf7d3" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85/vocab.txt", name: "vocab.txt", size: 9384, sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/onnx-asr-v0.13/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 652184014, sha256: "3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/onnx-asr-v0.13/decoder_joint-model.int8.onnx", name: "decoder_joint-model.int8.onnx", size: 8998286, sha256: "a449f49acd68979d418651dd2dcb737cc0f1bf0225e009e29ee326354edbf7d3" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/onnx-asr-v0.13/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/onnx-asr-v0.13/vocab.txt", name: "vocab.txt", size: 9384, sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d" },
 ];
 const F_CANARY_180M: &[ModelFile] = &[
-    ModelFile { url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/92c2231a4e2b2524277fea759be967d2e6edfc49/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 133710896, sha256: "996d1c89e6cbc891a7c88bf410884c178ffa474f7b13084522ac74a5e144cc81" },
-    ModelFile { url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/92c2231a4e2b2524277fea759be967d2e6edfc49/decoder-model.int8.onnx", name: "decoder-model.int8.onnx", size: 79520211, sha256: "9dd9c447872088c912e916d73751f9621a54085d5bc46788454fe904db51a914" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
-    ModelFile { url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/92c2231a4e2b2524277fea759be967d2e6edfc49/vocab.txt", name: "vocab.txt", size: 53555, sha256: "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77" },
+    ModelFile { url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/onnx-asr-v0.13/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 133710896, sha256: "996d1c89e6cbc891a7c88bf410884c178ffa474f7b13084522ac74a5e144cc81" },
+    ModelFile { url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/onnx-asr-v0.13/decoder-model.int8.onnx", name: "decoder-model.int8.onnx", size: 79520211, sha256: "9dd9c447872088c912e916d73751f9621a54085d5bc46788454fe904db51a914" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
+    ModelFile { url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/onnx-asr-v0.13/vocab.txt", name: "vocab.txt", size: 53555, sha256: "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77" },
 ];
 const F_CANARY_1B: &[ModelFile] = &[
-    ModelFile { url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 859078138, sha256: "6d96e9945898e5ace48f4efecd459ca1df81859730be27b8af6b197639403ee1" },
-    ModelFile { url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc/decoder-model.int8.onnx", name: "decoder-model.int8.onnx", size: 170040374, sha256: "52d83aa7aad41fbbe4f9dfcd341d784735a6eb4c6eb0d3290fc27a0d8ac39abf" },
-    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
-    ModelFile { url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/5ebc1520cef7b6b318b3526ad17adbfe00bc1bfc/vocab.txt", name: "vocab.txt", size: 208022, sha256: "2c9efe6104fd29522ea27ce0e3aef5d37c690af4e5a4232e643e23ca403ffea3" },
+    ModelFile { url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/onnx-asr-v0.13/encoder-model.int8.onnx", name: "encoder-model.int8.onnx", size: 859078138, sha256: "6d96e9945898e5ace48f4efecd459ca1df81859730be27b8af6b197639403ee1" },
+    ModelFile { url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/onnx-asr-v0.13/decoder-model.int8.onnx", name: "decoder-model.int8.onnx", size: 170040374, sha256: "52d83aa7aad41fbbe4f9dfcd341d784735a6eb4c6eb0d3290fc27a0d8ac39abf" },
+    ModelFile { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13/nemo128.onnx", name: "nemo128.onnx", size: 139764, sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f" },
+    ModelFile { url: "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/onnx-asr-v0.13/vocab.txt", name: "vocab.txt", size: 208022, sha256: "2c9efe6104fd29522ea27ce0e3aef5d37c690af4e5a4232e643e23ca403ffea3" },
 ];
 const F_WHISPER_MEDIUM: &[ModelFile] = &[
     ModelFile { url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-medium-q5_0.bin", name: "ggml-medium-q5_0.bin", size: 539212467, sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f" },

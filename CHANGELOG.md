@@ -4,6 +4,9 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 
 ## Unreleased
 
+- Fix: Parakeet v2, Parakeet v3, Canary 180M Flash and Canary 1B v2 failed to download with "HTTP 404" after their publisher reorganized the files. The models are the same, so ones you already have are kept
+- Fix: the speaker-identification model failed its download check for the same reason, so new installs couldn't tell the people on a call apart
+
 ## 0.1.1 (2026-12-21)
 
 - Security: updated `cookie`, `curve25519-dalek`, the bundled SQLite, `serde_json` and `url` to clear seven RustSec advisories, and replaced yanked crates
