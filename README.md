@@ -67,7 +67,7 @@ brew install --cask thekindofme/tap/milkrice
 
 ### Linux
 
-An x86_64 processor with AVX2 (most since 2013) and PipeWire or PulseAudio, on Ubuntu 24.04, Debian 13, Fedora 40 or anything newer. Releases after 0.1.1 include a `.deb`, an `.rpm` and an AppImage on the [releases page](https://github.com/thekindofme/milkrice/releases/latest); until then, build from source.
+An x86_64 processor with AVX2 (most since 2013) and PipeWire or PulseAudio, on Ubuntu 24.04, Debian 13, Fedora 40 or anything newer. Get the `.deb`, `.rpm` or AppImage from the [latest release](https://github.com/thekindofme/milkrice/releases/latest).
 
 - The call side of a meeting is whatever your current output device is playing. No permission is needed, and Milkrice follows you when you switch to a headset.
 - Calendars come from Evolution Data Server, so accounts added in GNOME's Settings → Online Accounts show up. On other desktops, install `evolution-data-server` or add a secret iCal address in Settings.

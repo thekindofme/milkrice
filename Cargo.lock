@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "milkrice"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "milkrice-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aec3",
  "anyhow",
@@ -3061,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "milkrice-sync"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
