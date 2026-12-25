@@ -232,6 +232,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs the network; run before a release (docs/RELEASING.md)"]
+    fn every_pinned_file_is_still_served_at_its_pinned_size() {
+        let client = download_client().unwrap();
+        let files = catalog::MODELS.iter().flat_map(|m| m.files).chain([&crate::diarize::EMBED_MODEL]);
+        let broken: Vec<String> = files
+            .filter_map(|f| match client.get(f.url).send() {
+                Ok(r) if r.status().is_success() && r.content_length() == Some(f.size) => None,
+                Ok(r) => Some(format!("{}: HTTP {}, {:?} bytes, expected {}", f.url, r.status(), r.content_length(), f.size)),
+                Err(e) => Some(format!("{}: {e}", f.url)),
+            })
+            .collect();
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+
+    #[test]
     fn read_timeouts_are_recognised_as_a_stall() {
         assert!(is_timeout(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
         assert!(!is_timeout(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)));
