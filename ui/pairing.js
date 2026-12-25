@@ -5,7 +5,7 @@ async function startPairing() {
   const box = $("#syncBox");
   let inv;
   try { inv = await invoke("sync_pair_start"); } catch (e) { fail(e); return; }
-  // The Mac refuses to grant once the code expires, so the confirm step must end then too.
+  // The desktop app refuses to grant once the code expires, so the confirm step must end then too.
   const deadline = Date.now() + (inv.expires_in_ms ?? 10 * 60 * 1000);
   S.pairing = true;
   const stop = async (cancel) => {

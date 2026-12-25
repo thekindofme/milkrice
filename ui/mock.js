@@ -43,7 +43,7 @@
     ["parakeet-v3", "Parakeet TDT 0.6B v3", "Fast, accurate notes in 25 European languages", 456, ["en", "de", "fr"], 0.82, 0.86, false, true, true],
     ["canary-180m-flash", "Canary 180M Flash", "Tiny and instant, runs well on any hardware", 146, ["en", "de", "es", "fr"], 0.75, 0.92, true, true, false],
     ["whisper-medium", "Whisper Medium", "Broadest language coverage, a little slower", 469, Array(99).fill("x"), 0.78, 0.45, true, false, false],
-    ["moonshine-base", "Moonshine Base", "Small and quick for English on older Macs", 61, ["en"], 0.7, 0.95, false, true, false],
+    ["moonshine-base", "Moonshine Base", "Small and quick for English on older computers", 61, ["en"], 0.7, 0.95, false, true, false],
   ].map(([id, name, tagline, size_mb, languages, accuracy, speed, translate, live, recommended], i) => ({ id, name, tagline, size_mb, languages, accuracy, speed, translate, live, recommended, downloaded: i === 0, language_label: languages.length === 1 ? "English only" : `${languages.length} languages` }));
   const events = [
     { event: { id: "e1", title: "Design review", start: iso(now - 2 * 60e3), end: iso(now + 28 * 60e3), attendees: people, location: null, meeting_url: "https://meet.google.com/abc", calendar: "Work", calendar_color: null, all_day: false }, real: true, meeting_id: null },

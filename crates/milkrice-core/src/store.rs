@@ -193,7 +193,12 @@ impl Store {
             // Older builds stored speaker voice prints; never keep biometric data on disk.
             conn.execute("UPDATE meetings SET clusterer=NULL WHERE clusterer IS NOT NULL", [])?;
             // A crash or force-quit can leave a meeting marked as recording; nothing is recording now.
-            conn.execute("UPDATE meetings SET status='done', ended_at=COALESCE(ended_at, started_at) WHERE status='recording'", [])?;
+            conn.execute(
+                "UPDATE meetings SET status='done', ended_at=COALESCE(ended_at, started_at),
+                   duration_ms=MAX(duration_ms, COALESCE((SELECT MAX(end_ms) FROM segments WHERE meeting_id=meetings.id), 0))
+                 WHERE status='recording'",
+                [],
+            )?;
         }
         Ok(store)
     }
@@ -391,6 +396,13 @@ impl Store {
             "UPDATE meetings SET ended_at=?1, status='done', duration_ms=?2 WHERE id=?3",
             params![Utc::now().to_rfc3339(), duration_ms as i64, id],
         )?;
+        Ok(())
+    }
+
+    /// The meeting turned out to be at least this long.
+    pub fn extend_duration(&self, id: &str, duration_ms: u64) -> Result<()> {
+        let c = self.conn.lock();
+        c.execute("UPDATE meetings SET duration_ms=MAX(duration_ms, ?1) WHERE id=?2", params![duration_ms as i64, id])?;
         Ok(())
     }
 
@@ -741,6 +753,7 @@ mod edge_tests {
         assert_eq!(prints, 0);
         assert_eq!(m.status, "done");
         assert_eq!(m.ended_at, m.started_at);
+        assert_eq!(m.duration_ms, 1500, "at least as long as its transcript");
         // Old data stays usable with the new features.
         assert_eq!(s.segments("old1").unwrap()[0].text, "hello from v1");
         assert_eq!(s.get_setting("settings").unwrap().as_deref(), Some("{\"language\":\"auto\"}"));

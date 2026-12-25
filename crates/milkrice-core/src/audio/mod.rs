@@ -1,11 +1,17 @@
 //! Audio capture.
-//! Mic via cpal. System audio (everyone else on the call) via a Core Audio process tap on
-//! macOS, which also hears iPhone/FaceTime calls; ScreenCaptureKit is the fallback.
+//! macOS: the mic via cpal, and system audio (everyone else on the call) via a Core Audio
+//! process tap, which also hears iPhone/FaceTime calls; ScreenCaptureKit is the fallback.
+//! Linux: both from the sound server, PipeWire or PulseAudio.
 //! Every frame sent downstream is 16 kHz mono f32 (see `crate::SAMPLE_RATE`).
 use crate::types::{AudioFrame, AudioSource};
 use anyhow::Result;
 
+#[cfg(target_os = "macos")]
 mod mic;
+#[cfg(not(target_os = "macos"))]
+mod pulse;
+#[cfg(not(target_os = "macos"))]
+use pulse as mic;
 mod resample;
 #[cfg(target_os = "macos")]
 mod system;
@@ -46,16 +52,7 @@ pub fn list_input_devices() -> Vec<String> {
 
 /// Names of the current system default input and output devices.
 pub fn default_devices() -> (Option<String>, Option<String>) {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    // CoreAudio can block while a permission prompt is pending: never hang the caller.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let host = cpal::default_host();
-        let i = host.default_input_device().and_then(|d| d.name().ok());
-        let o = host.default_output_device().and_then(|d| d.name().ok());
-        let _ = tx.send((i, o));
-    });
-    rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or((None, None))
+    mic::default_devices()
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -122,7 +119,7 @@ pub fn start_mic_watched(
     mic::start_mic(device, tx, Some(errors), hires)
 }
 
-/// Start capturing system output audio (other meeting participants). macOS only.
+/// Start capturing system output audio (other meeting participants).
 pub fn start_system(tx: Sender<AudioFrame>) -> Result<CaptureHandle> {
     start_system_inner(tx, None, false)
 }
@@ -147,13 +144,13 @@ fn start_system_inner(tx: Sender<AudioFrame>, errors: Option<CaptureErrors>, hir
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (tx, errors, hires);
-        Err(anyhow::anyhow!("system audio capture is only supported on macOS"))
+        mic::start_system(tx, errors, hires)
     }
 }
 
 /// Whether the app may capture system audio: System Audio Recording (process tap) or Screen
-/// Recording (ScreenCaptureKit fallback) on macOS.
+/// Recording (ScreenCaptureKit fallback) on macOS. Linux has no such permission, only a sound
+/// server that is there or not.
 pub fn system_audio_permitted() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -161,7 +158,7 @@ pub fn system_audio_permitted() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        mic::available()
     }
 }
 
@@ -178,7 +175,7 @@ pub fn ask_call_audio_permission_if_unknown() {
     }
 }
 
-/// Ask macOS for system audio permission (opens the prompt / Settings once). Blocks until the
+/// Ask for system audio permission (macOS opens the prompt / Settings once). Blocks until the
 /// System Audio Recording prompt is answered.
 pub fn request_system_audio_permission() -> bool {
     #[cfg(target_os = "macos")]
@@ -189,6 +186,6 @@ pub fn request_system_audio_permission() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        mic::available()
     }
 }

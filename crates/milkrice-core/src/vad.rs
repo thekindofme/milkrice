@@ -94,6 +94,14 @@ impl Vad {
         out
     }
 
+    /// Go on at `pos` samples from the start, after a gap. Returns the utterance it cut off.
+    pub fn skip_to(&mut self, pos: u64) -> Option<Utterance> {
+        let cut = self.flush();
+        self.preroll.clear();
+        self.frames_seen = pos / FRAME as u64;
+        cut
+    }
+
     /// True while an utterance is open (speech, or its hangover, not yet emitted).
     pub fn in_speech(&self) -> bool {
         self.current.is_some()

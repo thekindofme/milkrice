@@ -77,7 +77,7 @@ pub fn login_shell_path() -> Option<&'static str> {
     // The first caller holds the lock for everyone else (every AI call, the agents screen), so
     // an rc file that waits for input must not be able to hold it forever.
     P.get_or_init(|| {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.into());
         let s = login_shell_output(&shell, "printf '__MILKRICE_PATH__%s__END__' \"$PATH\"", LOGIN_SHELL_TIMEOUT)?;
         let a = s.find("__MILKRICE_PATH__")? + "__MILKRICE_PATH__".len();
         let b = s[a..].find("__END__")? + a;

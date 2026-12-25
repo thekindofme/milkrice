@@ -465,7 +465,7 @@ function renderSysWarn() {
   const d = S.micDiag || {};
   let text, action;
   if (S.sysWarn === "mic-perm") {
-    text = "macOS isn't letting Milkrice use the microphone.";
+    text = LINUX ? "Milkrice can't reach this computer's microphone." : "macOS isn't letting Milkrice use the microphone.";
     action = `<button class="btn small ember" id="sysFix">Allow microphone</button>`;
   } else if (S.sysWarn === "mic") {
     const what = d.kind === "silent" ? `${esc(active)} isn't sending any sound` : `Milkrice can barely hear you on ${esc(active)}`;
@@ -561,7 +561,7 @@ function renderHome(v) {
   const evs = S.events.filter((x) => new Date(x.event.end) > now && (x.real || !S.settings?.only_real_meetings)).slice(0, 6);
   const calOk = S.perms?.calendar === "granted";
   let h = `<div class="page"><h1 class="hello">${greet}${esc(name)}</h1>
-    <p class="hello-sub">${S.rec.recording ? "Milkrice is listening." : evs.length ? `${evs.length} meeting${evs.length > 1 ? "s" : ""} coming up.` : "Your notes, kept on this Mac."}</p>`;
+    <p class="hello-sub">${S.rec.recording ? "Milkrice is listening." : evs.length ? `${evs.length} meeting${evs.length > 1 ? "s" : ""} coming up.` : `Your notes, kept on ${HERE}.`}</p>`;
   const missing = ["microphone", "system_audio", "calendar"].filter((k) => S.perms && S.perms[k] !== "granted");
   if (missing.length) h += `<div class="callout setup">${ICON.spark}<div style="flex:1">Milkrice can't hear everything yet — ${missing.length} permission${missing.length > 1 ? "s" : ""} to go.</div><button class="btn small ember" id="setupPerms">Finish setup</button></div><div style="height:14px"></div>`;
   h += `<label class="ask-all">${ICON.spark}<input id="askAll" placeholder="Ask your recent meetings…" value="${esc(S.homeQ || "")}" /></label>`;
@@ -586,7 +586,7 @@ function renderHome(v) {
     }
     h += `</div>`;
   } else {
-    h += `<div class="callout">${ICON.cal}<div>${calOk ? "Nothing else on your calendar today." : "Connect your calendar and Milkrice will nudge you as meetings start — and stop when they end. It reads the calendars already on this Mac; no sign-in."}</div></div>`;
+    h += `<div class="callout">${ICON.cal}<div>${calOk ? "Nothing else on your calendar today." : `Connect your calendar and Milkrice will nudge you as meetings start — and stop when they end. It reads the calendars already on ${HERE}; no sign-in.`}</div></div>`;
   }
   h += `<div class="section-h"><h3>Recent notes</h3></div>`;
   if (S.meetings.length) {
@@ -624,9 +624,11 @@ function renderHome(v) {
   };
 }
 
-async function connectCalendar() { await grantPerm("calendar"); }
+async function connectCalendar() {
+  if (S.perms?.calendar === "unsupported") { S.view = "settings"; render(); } else await grantPerm("calendar");
+}
 
-// Honest privacy badge: "On this Mac" only when notes are written locally (or not at all).
+// Honest privacy badge: "On this Mac" (or computer) only when notes are written locally (or not at all).
 function renderBadge() {
   const b = document.querySelector(".local-badge");
   if (!b || !S.settings) return;
@@ -634,11 +636,11 @@ function renderBadge() {
   const p = S.settings.provider;
   const local = p === "ollama";
   const name = { claude: "Claude", codex: "Codex", ollama: "Ollama" }[p];
-  if (local || !p) { b.textContent = "● On this Mac"; b.title = p ? "Audio, transcripts and notes stay on this Mac" : "Audio, transcripts and notes stay on this Mac. AI notes are off until you choose who writes them."; }
-  else { b.textContent = `● Audio on this Mac · notes via ${name}`; b.title = `Audio and transcripts stay on this Mac. When notes are written, the transcript text is sent to ${name}.`; }
+  if (local || !p) { b.textContent = `● On ${HERE}`; b.title = `Audio, transcripts and notes stay on ${HERE}${p ? "" : ". AI notes are off until you choose who writes them."}`; }
+  else { b.textContent = `● Audio on ${HERE} · notes via ${name}`; b.title = `Audio and transcripts stay on ${HERE}. When notes are written, the transcript text is sent to ${name}.`; }
   renderAutoMarker();
   // With the auto-record marker beside it, keep the badge short (the full text stays in the tooltip).
-  if (S.settings.calendar_mode === "auto") b.textContent = local || !p ? "● On this Mac" : `● Notes: ${name}`;
+  if (S.settings.calendar_mode === "auto") b.textContent = local || !p ? `● On ${HERE}` : `● Notes: ${name}`;
 }
 
 // Auto-record must never be forgotten: a persistent marker in the sidebar footer.
@@ -685,13 +687,6 @@ async function turnOffAutoRecord() {
 }
 
 // ------------------------------------------------------------------ permissions
-const PERMS = [
-  ["microphone", "Microphone", "Hears your side of the conversation."],
-  ["system_audio", "Other participants", "Hears everyone else on the call (Screen & System Audio Recording). Milkrice never records your screen."],
-  ["calendar", "Calendar", "Knows when meetings start and who's in them. Reads calendars already on this Mac."],
-  ["notifications", "Notifications", "Taps you on the shoulder when a meeting starts or notes are ready."],
-];
-const PERM_PANE = { microphone: "Microphone", system_audio: "Screen & System Audio Recording", calendar: "Calendars", notifications: "Notifications" };
 S.permHelp = {}; // kind -> "settings" | "restart"
 
 async function refreshPerms() {
@@ -702,10 +697,13 @@ async function refreshPerms() {
   return S.perms;
 }
 
+// Nothing left for the user to allow (a desktop without a calendar service can't be granted one).
+const permsReady = () => ["microphone", "system_audio", "calendar"].every((k) => ["granted", "unsupported"].includes(S.perms?.[k]));
+
 async function grantPerm(kind) {
   try {
     const r = await invoke("grant_permission", { kind });
-    if (r.opened_settings) S.permHelp[kind] = kind === "system_audio" ? "restart" : "settings";
+    if (r.opened_settings) S.permHelp[kind] = kind === "system_audio" && !LINUX ? "restart" : "settings";
     await refreshPerms();
     renderPermsInPlace();
     if (kind === "calendar" && S.perms.calendar === "granted") { toast("Calendar connected"); setTimeout(loadEvents, 1200); }
@@ -720,15 +718,10 @@ function permsHtml() {
     const help = S.permHelp[k];
     let action;
     if (ok) action = `<span class="badge sage">${ICON.check.replace("<svg", '<svg style="width:11px;height:11px;stroke-width:2.4"')} Allowed</span>`;
+    else if (st === "unsupported") action = `<span class="hint">Not available here. You can still add calendars in Settings.</span>`;
     else if (help === "restart") action = `<button class="btn small" data-perm-open="${k}">Open Settings</button><button class="btn small primary" id="permRestart">Restart Milkrice</button>`;
     else action = `<button class="btn small ${k === "microphone" || k === "system_audio" ? "primary" : ""}" data-perm="${k}">${st === "denied" ? "Open Settings" : "Allow"}</button>`;
-    const hint = !ok && help
-      ? `<div class="perm-hint">${k === "system_audio"
-          ? `System Settings is open at <b>Privacy &amp; Security → Screen &amp; System Audio Recording</b>. Switch <b>Milkrice</b> on — if it isn't listed, click <b>+</b> and pick Milkrice from the Finder window that just opened. macOS only applies this after a restart, so then press <b>Restart Milkrice</b>.`
-          : st === "denied"
-            ? `macOS remembers an earlier “Don't Allow”. In <b>Privacy &amp; Security → ${PERM_PANE[k]}</b> (now open), switch <b>Milkrice</b> on.`
-            : `macOS didn't show its prompt. Click <b>Allow</b> again; if nothing appears, quit and reopen Milkrice and try once more.`}</div>`
-      : "";
+    const hint = !ok && help ? `<div class="perm-hint">${permHint(k, st)}</div>` : "";
     return `<div class="perm ${ok ? "ok" : ""}"><span class="status ${ok ? "ok" : ""}"></span>
       <div class="pi"><b>${name}</b><span>${why}</span></div><div class="perm-act">${action}</div>${hint}</div>`;
   }).join("")}</div>`;
@@ -736,7 +729,7 @@ function permsHtml() {
 
 function bindPerms(root) {
   root.querySelectorAll("[data-perm]").forEach((b) => (b.onclick = async () => {
-    b.disabled = true; b.textContent = "Waiting for macOS…";
+    b.disabled = true; b.textContent = LINUX ? "Checking…" : "Waiting for macOS…";
     await grantPerm(b.dataset.perm);
   }));
   root.querySelectorAll("[data-perm-open]").forEach((b) => (b.onclick = () => invoke("open_permission_settings", { kind: b.dataset.permOpen })));
@@ -756,7 +749,7 @@ window.addEventListener("focus", () => refreshPerms().then(() => { renderPermsIn
 
 function openPermsSheet(title) {
   const dlg = dialog(`<form><h4>${esc(title || "Let Milkrice listen")}</h4>
-    <p class="hint" style="margin:0 0 10px">Audio is processed on this Mac and never uploaded. Each switch takes a second.</p>
+    <p class="hint" style="margin:0 0 10px">Audio is processed on ${HERE} and never uploaded.${LINUX ? "" : " Each switch takes a second."}</p>
     <div class="perms-slot">${permsHtml()}</div>
     <div class="actions"><button type="button" class="btn" data-cancel>Done</button></div></form>`, () => {});
   dlg.style.width = "520px";
@@ -915,7 +908,7 @@ function formatHtml(opts) {
 function provenanceHtml(m) {
   const tpl = (S.templates.find((t) => t.id === m.template) || {}).name || (m.template === "auto" ? "Auto" : m.template);
   const by = m.enhanced_by ? `<b>${esc(m.enhanced_by)}</b>` : "an AI model";
-  const stt = m.stt_model ? ` Transcribed on this Mac by ${m.stt_model}.` : "";
+  const stt = m.stt_model ? ` Transcribed on ${HERE} by ${m.stt_model}.` : "";
   return `<div class="src-strip" title="AI notes can contain mistakes. Check them against the transcript.${esc(stt)}">${ICON.spark}
     <span>Written by ${by} from your notes and the transcript${tpl === "Auto" ? "" : ` · ${esc(tpl)} format`}${m.enhanced_edited ? ` · <span class="edited">edited by you</span>` : ""}</span></div>`;
 }
@@ -928,7 +921,7 @@ function regenConfirmHtml() {
 
 function choosePromptHtml() {
   return `<div class="callout choose">${ICON.spark}<div style="flex:1"><b>Choose who writes your notes</b>
-    <span>Milkrice hasn't written AI notes for this meeting because you haven't picked an AI yet. Nothing has left this Mac.</span></div>
+    <span>Milkrice hasn't written AI notes for this meeting because you haven't picked an AI yet. Nothing has left ${HERE}.</span></div>
     <button class="btn small ember" id="chooseProv">Choose</button></div>`;
 }
 
@@ -937,8 +930,8 @@ async function openProviderChooser(after) {
   if (!S.providers) await loadProviders(false).catch(() => {});
   const avail = (S.providers || []).filter((p) => p.available && p.signed_in);
   const dlg = dialog(`<form><h4>Who writes your notes?</h4>
-    <p class="hint" style="margin:0 0 10px">Milkrice sends the transcript text, never audio, to the AI you pick. Ollama keeps it all on this Mac. Milkrice remembers your choice.</p>
-    <div class="prov-pick">${avail.length ? avail.map((p) => `<button type="button" class="provider" data-pick="${p.id}"><span class="status ok"></span><div class="pi"><b>${esc(p.name)}</b><span>${esc(p.id === "ollama" ? "On this Mac. Nothing leaves it." : p.detail)}</span></div></button>`).join("")
+    <p class="hint" style="margin:0 0 10px">Milkrice sends the transcript text, never audio, to the AI you pick. Ollama keeps it all on ${HERE}. Milkrice remembers your choice.</p>
+    <div class="prov-pick">${avail.length ? avail.map((p) => `<button type="button" class="provider" data-pick="${p.id}"><span class="status ok"></span><div class="pi"><b>${esc(p.name)}</b><span>${esc(p.id === "ollama" ? `On ${HERE}. Nothing leaves it.` : p.detail)}</span></div></button>`).join("")
       : `<p class="hint">No AI found. Sign in to Claude Code (<code>claude</code>) or Codex (<code>codex login</code>), or run Ollama, then open Settings → AI notes.</p>`}</div>
     <div class="actions"><button type="button" class="btn" data-cancel>Not now</button></div></form>`, () => {});
   dlg.style.width = "460px";
@@ -1135,7 +1128,7 @@ function bindNote(v) {
   const ae = $("#aiEdit");
   if (ae) ae.onclick = () => { S.editingAi = m.id; S.confirmRegen = null; render(); const t = $("#aiEditor"); if (t) { autoGrow(t); t.focus(); } };
   const aed = $("#aiEditor");
-  if (aed) { autoGrow(aed); aed.oninput = () => autoGrow(aed); aed.onkeydown = (e) => { if (e.metaKey && e.key === "s") { e.preventDefault(); $("#aiSave").click(); } if (e.key === "Escape") $("#aiCancel").click(); }; }
+  if (aed) { autoGrow(aed); aed.oninput = () => autoGrow(aed); aed.onkeydown = (e) => { if (modKey(e) && e.key === "s") { e.preventDefault(); $("#aiSave").click(); } if (e.key === "Escape") $("#aiCancel").click(); }; }
   const as = $("#aiSave");
   if (as) as.onclick = async () => {
     const val = $("#aiEditor").value;
@@ -1271,7 +1264,7 @@ function openCtx(e) {
   e.preventDefault();
   const d = S.detail, m = d.meeting;
   const items = [];
-  if (sel.trim()) items.push(["sel", "Copy", "⌘C"]);
+  if (sel.trim()) items.push(["sel", "Copy", `${MOD}C`]);
   if (items.length) items.push(["-"]);
   if (m.notes.trim()) items.push(["mine", "Copy my notes"]);
   if (m.enhanced.trim()) items.push(["ai", "Copy AI notes"]);
@@ -1307,7 +1300,7 @@ function dockHtml() {
   if (r.recording) {
     return `<div class="dock recording">
       <span class="rec-live" title="${r.auto ? "Recording automatically (auto-record)" : "Recording"}"><span class="rec-dot"></span>REC${r.auto ? `<small>auto</small>` : ""}</span>
-      <span class="timer" id="dockTimer">${fmtDur(r.elapsed_ms || 0)}</span>
+      <span class="timer" id="dockTimer">${fmtDur(recordedMs())}</span>
       <button class="rec" id="dockStop" title="Stop recording">${ICON.stop}<span>Stop</span></button>
       ${deviceChipHtml(true)}
       ${recHere && here ? `<label class="ask">${ICON.spark}<input id="askInput" placeholder="Ask about this meeting…" /></label>
@@ -1341,6 +1334,8 @@ function shortDevice(name) {
   const n = name.replace(/\s*Microphone$/i, " mic").replace(/^MacBook (Air|Pro)/, "MacBook");
   return n.length > 22 ? n.slice(0, 21) + "…" : n;
 }
+// The app reports the recorded time every few seconds; count on from there in between.
+const recordedMs = () => (S.rec.elapsed_ms || 0) + (S.rec.recording && !S.rec.paused ? performance.now() - S.recAt : 0);
 const BARS = (n, id, cls) => `<span class="meter ${cls}" ${id ? `id="${id}"` : ""}>${Array.from({ length: n }, () => "<b></b>").join("")}</span>`;
 function deviceChipHtml(recording) {
   const sys = S.rec.system_audio;
@@ -1373,8 +1368,8 @@ async function openDevicePicker() {
       ${on ? BARS(5, "testBars", "me") : ""}</button>`;
   };
   pop.innerHTML = `<div class="dev-h">Microphone</div>
-    ${row("", "System default", d.default_input || "Follows macOS")}
-    ${d.inputs.filter((n) => n).map((n) => row(n, n, n === d.default_input ? "Current macOS default" : "")).join("")}
+    ${row("", "System default", d.default_input || "Follows your sound settings")}
+    ${d.inputs.filter((n) => n).map((n) => row(n, n, n === d.default_input ? "Current system default" : "")).join("")}
     <button class="link dev-find" id="devFind">Which mic can hear me?</button>
     <div class="dev-hint" id="devHint">${S.rec.recording ? "Switching keeps your transcript — Milkrice picks up right where it left off." : "Speak — the bars should move."}</div>
     <div class="dev-h" style="margin-top:6px">Other participants</div>
@@ -1456,7 +1451,7 @@ function paintLevels() {
   paint($("#testBars"), live ? S.levels.mic : S.testLevel);
   paint($("#obtBars"), live ? S.levels.mic : 0);
   const hint = $("#devHint");
-  if (hint && !live && S.testSilent) hint.innerHTML = `macOS is giving Milkrice silence from this mic. <button class="link" id="devMicFix">Fix</button>`, ($("#devMicFix").onclick = () => { closeDevicePicker(); openPermsSheet("Milkrice needs your microphone"); });
+  if (hint && !live && S.testSilent) hint.innerHTML = `${LINUX ? "Milkrice is getting" : "macOS is giving Milkrice"} silence from this mic. <button class="link" id="devMicFix">Fix</button>`, ($("#devMicFix").onclick = () => { closeDevicePicker(); if (LINUX) invoke("open_permission_settings", { kind: "microphone" }).catch(fail); else openPermsSheet("Milkrice needs your microphone"); });
 }
 
 // ------------------------------------------------------------------ settings
@@ -1498,8 +1493,8 @@ function modelsHtml() {
       <select class="field" id="langFilter">${LANGS.map(([k, n]) => `<option value="${k}" ${k === f ? "selected" : ""}>${n}</option>`).join("")}</select></div>
     ${mine.length ? mine.map(modelCard).join("") : `<p class="hint">None yet. Parakeet v2 is the best start for English; Parakeet v3 covers 25 European languages.</p>`}
     ${rec.length ? `<div class="models-toolbar"><h3>Recommended</h3></div>${rec.map(modelCard).join("")}` : ""}
-    ${more.length ? `<details class="more-models" id="moreModels" ${openMore ? "open" : ""}><summary>More models <span class="hint">${more.length} for other languages, translation or older Macs</span></summary>${more.map(modelCard).join("")}</details>` : ""}
-    <p class="hint">Models are open weights and run entirely on this Mac. Speaker recognition uses a small extra model (${S.models.speaker_model ? "installed" : "downloads with your first model"}).</p>`;
+    ${more.length ? `<details class="more-models" id="moreModels" ${openMore ? "open" : ""}><summary>More models <span class="hint">${more.length} for other languages, translation or older computers</span></summary>${more.map(modelCard).join("")}</details>` : ""}
+    <p class="hint">Models are open weights and run entirely on ${HERE}. Speaker recognition uses a small extra model (${S.models.speaker_model ? "installed" : "downloads with your first model"}).</p>`;
 }
 
 function seg(name, value, opts) {
@@ -1509,9 +1504,9 @@ const sw = (name, on) => `<button class="switch ${on ? "on" : ""}" data-switch="
 
 function renderSettings(v) {
   const s = S.settings;
-  let h = `<div class="page settings"><h1>Settings</h1><p class="desc">Audio and transcripts stay on this Mac. Only when Milkrice writes notes does the text go to the AI you pick below — choose Ollama to keep even that on-device.</p>
+  let h = `<div class="page settings"><h1>Settings</h1><p class="desc">Audio and transcripts stay on ${HERE}. Only when Milkrice writes notes does the text go to the AI you pick below — choose Ollama to keep even that on-device.</p>
 
-  <h2>Permissions</h2><p class="desc">macOS asks once for each. Milkrice takes you straight to the right switch.</p>
+  <h2>Permissions</h2><p class="desc">${LINUX ? "What Milkrice can hear and read on this computer." : "macOS asks once for each. Milkrice takes you straight to the right switch."}</p>
   <div class="perms-slot">${permsHtml()}</div>
 
   <h2>Transcription</h2><p class="desc">Pick an open-weights speech model. Bigger is more accurate; smaller is faster.</p>
@@ -1529,16 +1524,16 @@ function renderSettings(v) {
   <div id="calSources"><p class="hint">Checking calendars…</p></div>
   <div class="row"><div class="rl"><b>When a meeting starts</b><span>Notify you, start recording on its own, or stay quiet.</span></div>${seg("calendar_mode", s.calendar_mode, [["notify", "Notify me"], ["auto", "Record automatically"], ["off", "Off"]])}</div>
   <div id="hiddenEvs"></div>
-  ${s.calendar_mode === "auto" ? `<p class="auto-ack"><span class="rec-dot"></span><span>Auto-record is on. Milkrice records meetings with people in them by itself, shows <b>Auto-record</b> in the sidebar and menu bar while it's on, and tells you each time it starts. Let the people you meet know they're being transcribed.</span></p>` : ""}
+  ${s.calendar_mode === "auto" ? `<p class="auto-ack"><span class="rec-dot"></span><span>Auto-record is on. Milkrice records meetings with people in them by itself, shows <b>Auto-record</b> in the sidebar and ${TRAY} while it's on, and tells you each time it starts. Let the people you meet know they're being transcribed.</span></p>` : ""}
   <div class="row"><div class="rl"><b>Stop when the meeting ends</b><span>After the event's end time once the room goes quiet.</span></div>${sw("auto_stop", s.auto_stop)}</div>
-  <div class="row"><div class="rl"><b>Open at login</b><span>Milkrice waits in the menu bar so it can catch your first meeting of the day.</span></div><button class="switch" id="autostartSw" role="switch" aria-checked="false"></button></div>
-  <div class="row"><div class="rl"><b>Notice unscheduled calls</b><span>Zoom, Teams, Webex, Slack, FaceTime… using your mic.</span></div>${sw("detect_calls", s.detect_calls)}</div>
+  <div class="row"><div class="rl"><b>Open at login</b><span>Milkrice waits in the ${TRAY} so it can catch your first meeting of the day.</span></div><button class="switch" id="autostartSw" role="switch" aria-checked="false"></button></div>
+  <div class="row"><div class="rl"><b>Notice unscheduled calls</b><span>Zoom, Teams, Webex, Slack, ${LINUX ? "Discord" : "FaceTime"}… using your mic.</span></div>${sw("detect_calls", s.detect_calls)}</div>
   <div class="row"><div class="rl"><b>Only meetings with people</b><span>Skip focus blocks and reminders without guests or a call link.</span></div>${sw("only_real_meetings", s.only_real_meetings)}</div>
 
   <h2>Obsidian &amp; second brain</h2><p class="desc">Mirror every meeting into your vault as plain Markdown — summary, your notes and transcript, with attendees as [[links]]. Anything you add outside Milkrice's block is never touched.</p>
   <div id="obsBox"><p class="hint">Looking for vaults…</p></div>
 
-  <h2>iPhone sync</h2><p class="desc">Optional. Meetings you record with Milkrice for iPhone (beta) show up here, and yours show up there. They travel through a folder in your iCloud Drive, end-to-end encrypted with a key that only your paired devices hold.</p>
+  <h2>iPhone sync</h2><p class="desc">Optional. Meetings you record with Milkrice for iPhone (beta) show up here, and yours show up there. They travel through a folder ${LINUX ? "both can see (Google Drive, Dropbox, Syncthing…)" : "in your iCloud Drive"}, end-to-end encrypted with a key that only your paired devices hold.</p>
   <div id="syncBox"><p class="hint">Checking…</p></div>
 
   <h2>Agents</h2><p class="desc">Let Claude Code, Codex, Cursor, OpenCode, VS Code or any MCP client read your meetings. Your notes, AI summaries and speech transcripts stay clearly labelled so agents never confuse them.</p>
@@ -1548,7 +1543,7 @@ function renderSettings(v) {
   <div class="row"><div class="rl"><b>Microphone</b><span>Your voice is always labelled as you.</span></div><select class="field" id="micSel"><option value="">System default</option></select></div>
   <div class="row"><div class="rl"><b>Capture other participants</b><span>Transcribes everyone else on the call, not just you.</span></div>${sw("capture_system", s.capture_system)}</div>
   <div class="row"><div class="rl"><b>Recognise speakers</b><span>Tells voices apart locally; names come from the invite.</span></div>${sw("diarize", s.diarize)}</div>
-  <div class="row"><div class="rl"><b>Keep recordings</b><span>Off by default. When on, each meeting's audio is saved on this Mac (about 60 MB an hour) so you can replay any moment from the transcript.</span></div>${sw("keep_audio", s.keep_audio)}</div>
+  <div class="row"><div class="rl"><b>Keep recordings</b><span>Off by default. When on, each meeting's audio is saved on ${HERE} (about 60 MB an hour) so you can replay any moment from the transcript.</span></div>${sw("keep_audio", s.keep_audio)}</div>
   ${s.keep_audio ? `<div class="row"><div class="rl"><b>Delete recordings after</b><span id="audioUsage">Transcripts and notes are always kept.</span></div>${seg("audio_retention_days", String(s.audio_retention_days), [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["0", "Never"]])}</div>` : ""}
   <div class="row"><div class="rl"><b>Your name</b><span>Used for your lines in transcripts.</span></div><input class="field" id="userName" value="${esc(s.user_name)}" placeholder="Me" /></div>
   <p class="hint build-info" id="buildInfo">${buildInfoHtml()}</p>
@@ -1618,8 +1613,9 @@ async function loadSync() {
   if (!st.setup) {
     box.innerHTML = (st.icloud_available
       ? `<div class="provider"><span class="status"></span><div class="pi"><b>iCloud Drive</b><span>A “Milkrice Sync” folder that holds only sealed files. Apple can't read them, and there's no Milkrice server.</span></div><button class="btn small primary" id="syncOn">Turn on</button></div>`
+      : LINUX ? `<div class="callout">Choose a folder on this computer that your iPhone can also see, such as one kept in step by Google Drive, Dropbox or Syncthing. It holds only sealed files that the storage service can't read.</div>`
       : `<div class="callout">iCloud Drive is off on this Mac. Turn it on in System Settings › Apple Account › iCloud, or choose a folder your iPhone can also see.</div>`)
-      + `<button class="link" id="syncPick">Use another folder…</button>`;
+      + `<button class="link" id="syncPick">${LINUX ? "Choose a folder…" : "Use another folder…"}</button>`;
     const go = async (folder) => {
       box.querySelectorAll("button").forEach((b) => (b.disabled = true));
       try { await invoke("sync_setup", { folder }); toast("Sync is on. Now pair your iPhone."); loadSync(); } catch (e) { fail(e); loadSync(); }
@@ -1638,14 +1634,14 @@ async function loadSync() {
   box.innerHTML = `
     <div class="provider on"><span class="status ${st.error ? "" : "ok"}"></span><div class="pi"><b>${where}</b><span>${health}</span></div>
       <button class="btn small" id="syncNow">Sync now</button></div>
-    ${phones.map((d) => `<div class="provider on"><span class="dev-ic">${d.kind === "mac" ? ICON.disk : ICON.phone}</span><div class="pi"><b>${esc(d.name)}</b><span>${d.kind === "mac" ? "Mac" : "iPhone"} · last seen ${ago(d.last_seen)}</span></div></div>`).join("")}
+    ${phones.map((d) => `<div class="provider on"><span class="dev-ic">${d.kind === "mac" ? ICON.disk : ICON.phone}</span><div class="pi"><b>${esc(d.name)}</b><span>${d.kind === "mac" ? "Computer" : "iPhone"} · last seen ${ago(d.last_seen)}</span></div></div>`).join("")}
     ${phones.length ? "" : `<div class="callout">No iPhone yet. Install Milkrice for iPhone, then pair it here.</div>`}
-    <div style="display:flex;gap:10px;align-items:center;margin-top:10px"><button class="btn small ${phones.length ? "" : "primary"}" id="syncPair">Pair an iPhone</button><button class="link" id="syncLeave">Stop syncing on this Mac</button></div>
-    <p class="hint" style="margin-top:8px">When your iPhone asks for notes, this Mac writes them with the AI chosen above. Meetings from the iPhone are mirrored to Obsidian too, if that's on.</p>`;
+    <div style="display:flex;gap:10px;align-items:center;margin-top:10px"><button class="btn small ${phones.length ? "" : "primary"}" id="syncPair">Pair an iPhone</button><button class="link" id="syncLeave">Stop syncing on ${HERE}</button></div>
+    <p class="hint" style="margin-top:8px">When your iPhone asks for notes, ${HERE} writes them with the AI chosen above. Meetings from the iPhone are mirrored to Obsidian too, if that's on.</p>`;
   $("#syncNow").onclick = () => { invoke("sync_now"); toast("Syncing…", 1200); setTimeout(loadSync, 2500); };
   $("#syncPair").onclick = () => startPairing();
   $("#syncLeave").onclick = async () => {
-    if (!confirm("Stop syncing on this Mac? Your meetings stay here. The key is removed from this Mac, so you'd need to set up sync again to rejoin.")) return;
+    if (!confirm(`Stop syncing on ${HERE}? Your meetings stay here. The key is removed from ${HERE}, so you'd need to set up sync again to rejoin.`)) return;
     try { await invoke("sync_leave"); loadSync(); } catch (e) { fail(e); }
   };
 }
@@ -1655,14 +1651,14 @@ async function loadCalendarSources() {
   if (!box) return;
   let c;
   try { c = await invoke("calendar_sources"); } catch (e) { box.innerHTML = `<p class="hint">${esc(e)}</p>`; return; }
-  const macOk = S.perms?.calendar === "granted";
+  const localOk = S.perms?.calendar === "granted";
   const feeds = c.feeds.map((f) => `<div class="provider on"><span class="status ok"></span><div class="pi"><b>${esc(f.name)}</b><span>Read-only iCal subscription · ${esc(f.host)}${f.owner_email ? ` · as ${esc(f.owner_email)}` : ""}</span></div><button class="link" data-feed-rm="${esc(f.id)}">Remove</button></div>`).join("");
   box.innerHTML = `
-    <div class="provider ${macOk ? "on" : ""}"><span class="status ${macOk ? "ok" : ""}"></span>
-      <div class="pi"><b>Calendars on this Mac</b><span>${macOk ? `${c.event_count} upcoming events${c.calendars_with_events.length ? ` from ${esc(c.calendars_with_events.join(", "))}` : ""}. Includes any account added in System Settings → Internet Accounts.` : "Needs Calendar permission (Permissions above)."}</span></div>
-      ${macOk ? '<span class="badge sage">Connected</span>' : ""}</div>
+    <div class="provider ${localOk ? "on" : ""}"><span class="status ${localOk ? "ok" : ""}"></span>
+      <div class="pi"><b>Calendars on ${HERE}</b><span>${localOk ? `${c.event_count} upcoming events${c.calendars_with_events.length ? ` from ${esc(c.calendars_with_events.join(", "))}` : ""}. Includes any account added in ${ACCOUNTS}.` : S.perms?.calendar === "unsupported" ? "Needs Evolution Data Server, which GNOME Calendar uses. Without it, add calendars by address below." : "Needs Calendar permission (Permissions above)."}</span></div>
+      ${localOk ? `<span class="badge sage">Connected</span>${LINUX ? '<button class="link" id="calOff">Turn off</button>' : ""}` : ""}</div>
     ${feeds}
-    <details class="gcal" ${c.feeds.length || (macOk && c.event_count) ? "" : "open"}><summary><b>Add Google Calendar</b> <span class="hint">— two ways, both without giving Milkrice your Google password</span></summary>
+    <details class="gcal" ${c.feeds.length || (localOk && c.event_count) ? "" : "open"}><summary><b>Add Google Calendar</b> <span class="hint">— two ways, both without giving Milkrice your Google password</span></summary>
       <div class="gcal-body">
         <p><b>Least access (recommended):</b> paste your calendar's <i>secret address in iCal format</i>. Milkrice can only read that one calendar, can't change anything, and you can revoke it any time by resetting the address in Google.</p>
         <ol class="steps-mini">
@@ -1675,10 +1671,12 @@ async function loadCalendarSources() {
           <input class="field" id="feedEmail" placeholder="Your email on that calendar (optional)" />
           <button class="btn small primary" id="feedAdd">Add</button>
         </div>
-        <p class="hint">Your email lets Milkrice skip meetings you've declined. The address is stored only on this Mac.</p>
-        <p><b>Or, no new access at all:</b> add your Google account in <a href="#" data-open="x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension">System Settings → Internet Accounts</a> with Calendars on. Milkrice then sees it through the Calendar permission it already has.</p>
+        <p class="hint">Your email lets Milkrice skip meetings you've declined. The address is stored only on ${HERE}.</p>
+        <p><b>Or, no new access at all:</b> add your Google account in ${LINUX ? ACCOUNTS : `<a href="#" data-open="x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension">${ACCOUNTS}</a>`} with Calendars on. Milkrice then sees it through the Calendar permission it already has.</p>
       </div></details>`;
   box.querySelectorAll("[data-open]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); T.opener?.openUrl(a.dataset.open).catch(fail); }));
+  const off = $("#calOff");
+  if (off) off.onclick = async () => { try { await invoke("revoke_calendar_access"); } catch (e) { fail(e); } await refreshPerms(); loadCalendarSources(); loadEvents(); };
   box.querySelectorAll("[data-feed-rm]").forEach((b) => (b.onclick = async () => { await invoke("remove_calendar_feed", { id: b.dataset.feedRm }).catch(fail); S.settings = await invoke("get_settings"); loadCalendarSources(); setTimeout(loadEvents, 1500); }));
   const add = $("#feedAdd");
   if (add) add.onclick = async () => {
@@ -1818,23 +1816,23 @@ function renderOnboarding(v) {
   if (S.obTest) return renderObTest(v);
   const hasModel = S.models?.models.some((m) => m.downloaded);
   const dling = S.models?.models.find((m) => S.progress[m.id] && !S.progress[m.id].finished);
-  const permsOk = ["microphone", "system_audio", "calendar"].every((k) => S.perms?.[k] === "granted");
+  const permsOk = permsReady();
   const avail = (S.providers || []).filter((p) => p.available && p.signed_in);
   const chosen = S.settings.provider ? avail.find((p) => p.id === S.settings.provider) : null;
   const skipped = !chosen && S.obNoAi;
   const ai = chosen || skipped;
   const pct = dling && S.progress[dling.id].total ? Math.round((S.progress[dling.id].done / S.progress[dling.id].total) * 100) : 0;
   v.innerHTML = `<div class="onboard"><img class="illus" src="img/onboarding.jpg" alt="">
-    <h1>Notes that write themselves.<br>Audio never leaves your Mac.</h1>
-    <p>Milkrice transcribes your meetings with an open model on this Mac and turns your rough jottings into clean notes. No account, no bots in your calls. To write the notes, the transcript text goes to the AI you choose — or stays here with Ollama.</p>
+    <h1>Notes that write themselves.<br>Audio never leaves ${LINUX ? HERE : "your Mac"}.</h1>
+    <p>Milkrice transcribes your meetings with an open model on ${HERE} and turns your rough jottings into clean notes. No account, no bots in your calls. To write the notes, the transcript text goes to the AI you choose — or stays here with Ollama.</p>
     <div class="steps" id="obModels">
       <div class="step ${hasModel ? "done" : ""}"><span class="n">${hasModel ? "✓" : 1}</span><div><b>Download a speech model</b><span>${hasModel ? "Ready." : dling ? `Downloading ${esc(dling.name)}… ${pct}%` : "Parakeet v2 (661 MB) — fast and accurate for English."}</span></div>
         ${hasModel ? "" : dling ? `<div class="progress" style="width:120px"><i style="width:${pct}%"></i></div>` : `<div style="display:flex;gap:6px"><button class="btn small" id="obMore">Other models</button><button class="btn small primary" id="obDl">Download</button></div>`}</div>
-      <div class="step ${permsOk ? "done" : ""}" style="grid-template-columns:28px 1fr"><span class="n">${permsOk ? "✓" : 2}</span><div><b>Let Milkrice listen</b><span>One click each — Milkrice opens the right switch for you.</span>
+      <div class="step ${permsOk ? "done" : ""}" style="grid-template-columns:28px 1fr"><span class="n">${permsOk ? "✓" : 2}</span><div><b>Let Milkrice listen</b><span>${LINUX ? "One click each." : "One click each — Milkrice opens the right switch for you."}</span>
         <div class="perms-slot" style="margin-top:10px">${permsHtml()}</div></div></div>
       ${S.vaults?.length ? `<div class="step ${S.settings.obsidian ? "done" : ""}"><span class="n">${S.settings.obsidian ? "✓" : "★"}</span><div><b>Keep notes in Obsidian <span class="hint">(optional)</span></b><span>${S.settings.obsidian ? `Every meeting is mirrored into ${esc(S.settings.obsidian.root.split("/").pop())}/${esc(S.settings.obsidian.folder)}.` : `Found your vault “${esc(S.vaults[0].name)}”. Mirror every meeting there as Markdown.`}</span></div>
         ${S.settings.obsidian ? "" : `<button class="btn small" id="obVault">Use it</button>`}</div>` : ""}
-      <div class="step ${ai ? "done" : ""}"><span class="n">${ai ? "✓" : 3}</span><div><b>Who writes your notes?</b><span>${chosen ? `${esc(chosen.name)}: ${chosen.id === "ollama" ? "on this Mac, nothing leaves it." : "the transcript text is sent to it when notes are written. Audio never is."} <button class="link" id="obChange">Change</button>` : skipped ? `No AI for now. Milkrice only transcribes, and nothing leaves this Mac. Pick one later in Settings → AI notes. <button class="link" id="obChange">Choose now</button>` : S.providers ? (avail.length ? "Pick one and Milkrice remembers it. Claude and Codex use your existing subscription; Ollama keeps everything on this Mac." : "Sign in to Claude Code (claude) or Codex (codex login), or run Ollama.") : "Checking…"}</span>
+      <div class="step ${ai ? "done" : ""}"><span class="n">${ai ? "✓" : 3}</span><div><b>Who writes your notes?</b><span>${chosen ? `${esc(chosen.name)}: ${chosen.id === "ollama" ? `on ${HERE}, nothing leaves it.` : "the transcript text is sent to it when notes are written. Audio never is."} <button class="link" id="obChange">Change</button>` : skipped ? `No AI for now. Milkrice only transcribes, and nothing leaves ${HERE}. Pick one later in Settings → AI notes. <button class="link" id="obChange">Choose now</button>` : S.providers ? (avail.length ? `Pick one and Milkrice remembers it. Claude and Codex use your existing subscription; Ollama keeps everything on ${HERE}.` : "Sign in to Claude Code (claude) or Codex (codex login), or run Ollama.") : "Checking…"}</span>
           ${!ai && S.providers ? `<div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">${avail.map((p) => `<button class="btn small" data-ob-prov="${p.id}">${esc(p.name)}</button>`).join("")}<button class="btn small quiet" id="obNoAi">Not now</button></div>` : ""}</div>
         ${ai || !S.providers || avail.length ? "" : `<button class="btn small" id="obAi">Check again</button>`}</div>
     </div>
@@ -1864,7 +1862,7 @@ function renderObTest(v) {
   const lines = t.lines.map((s) => `<div class="ob-line ${s.speaker === "me" ? "me" : ""}"><span class="ts">${fmtTs(s.start_ms)}</span><span>${esc(s.text)}</span></div>`).join("");
   let body, actions;
   if (t.phase === "ready") {
-    body = `<p>Milkrice will record into a scratch note for ${OB_TEST_SECS} seconds. Say something out loud, like what you're working on today, and watch the words appear. Everything stays on this Mac.</p>`;
+    body = `<p>Milkrice will record into a scratch note for ${OB_TEST_SECS} seconds. Say something out loud, like what you're working on today, and watch the words appear. Everything stays on ${HERE}.</p>`;
     actions = `<button class="btn ember" id="obtStart"><span class="dot-w"></span>Start the test</button><button class="btn" id="obtSkip">Skip</button>`;
   } else if (t.phase === "recording") {
     body = `<div class="ob-live"><span class="rec-badge"><span class="rec-dot"></span>REC</span><span class="ob-count" id="obtCount">${t.left}s</span>
@@ -1874,7 +1872,7 @@ function renderObTest(v) {
   } else {
     const heard = t.lines.length > 0;
     body = `<div class="ob-lines">${lines || ""}</div>
-      ${heard ? `<p>That's Milkrice hearing you, transcribed on this Mac. You're ready for your next meeting.</p>`
+      ${heard ? `<p>That's Milkrice hearing you, transcribed on ${HERE}. You're ready for your next meeting.</p>`
         : `<p>Milkrice didn't hear anything. Check the mic is the right one and isn't muted, then try again.</p>`}`;
     actions = heard
       ? `<button class="btn primary" id="obtDone">Looks good</button><button class="link" id="obtKeep">Keep this test note</button>`
@@ -1966,10 +1964,10 @@ $("#search").oninput = (e) => { S.query = e.target.value; clearTimeout(e.target.
 document.querySelector(".brand").onclick = goHome;
 $("#homeBtn").onclick = goHome;
 document.addEventListener("keydown", (e) => {
-  if (e.metaKey && e.key === "n") { e.preventDefault(); $("#newNote").click(); }
-  if (e.metaKey && e.key === ",") { e.preventDefault(); $("#openSettings").click(); }
-  if (e.metaKey && e.key === "k") { e.preventDefault(); $("#search").focus(); }
-  if (e.metaKey && (e.key === "[" || (e.shiftKey && e.key.toLowerCase() === "h"))) { e.preventDefault(); goHome(); }
+  if (modKey(e) && e.key === "n") { e.preventDefault(); $("#newNote").click(); }
+  if (modKey(e) && e.key === ",") { e.preventDefault(); $("#openSettings").click(); }
+  if (modKey(e) && e.key === "k") { e.preventDefault(); $("#search").focus(); }
+  if (modKey(e) && (e.key === "[" || (e.shiftKey && e.key.toLowerCase() === "h"))) { e.preventDefault(); goHome(); }
 });
 
 // ------------------------------------------------------------------ live events
@@ -2009,28 +2007,34 @@ function wireEvents() {
     const changed = r.recording !== S.rec.recording || r.paused !== S.rec.paused || r.meeting_id !== S.rec.meeting_id || r.system_audio !== S.rec.system_audio || !!r.auto !== !!S.rec.auto;
     if (!r.recording) S.autoTitle = null;
     const finishing = r.finishing;
-    // The call-audio capture hears everything this Mac plays, so replaying a recording while
+    // The call-audio capture hears everything this computer plays, so replaying a recording while
     // recording would put it in the transcript as "the others".
     if (r.recording && !S.rec.recording && player.meeting) stopPlayer();
     S.rec = r;
+    S.recAt = performance.now();
     if (finishing) toast("Recording stopped");
     if (changed) { render(true); renderSidebar(); renderSysWarn(); if (!r.recording) { S.sysWarn = false; loadMeetings(); } }
-    else { const t = $("#dockTimer"); if (t) t.textContent = fmtDur(r.elapsed_ms || 0); }
   });
+  setInterval(() => { const t = $("#dockTimer"); if (t) t.textContent = fmtDur(recordedMs()); }, 1000);
   listen("prompt", (p) => { S.prompt = p; renderBanner(); });
   listen("auto-recording", (p) => { S.autoTitle = p.title; S.autoHidden = null; renderBanner(); });
-  // Changed outside the window (e.g. "Turn off auto-record" in the menu bar).
+  // Changed outside the window (e.g. "Turn off auto-record" in the menu bar or tray).
   listen("settings-changed", async () => { S.settings = await invoke("get_settings"); renderBadge(); renderBanner(true); if (S.view === "settings") render(); });
   listen("open-meeting", (p) => { loadMeetings(); openMeeting(p.id, "notes").catch(fail); });
   listen("meeting-updated", (p) => { loadMeetings(); loadFolders(); if (p.id === S.meetingId) refreshDetail(); });
   listen("busy", (p) => { if (S.detail && p.id === S.meetingId) { S.detail.busy = p.what; const bz = $("#busyBox"); if (bz) bz.innerHTML = busyHtml(S.detail); const rg = $("#regen"); if (rg) rg.disabled = !!p.what; } });
-  listen("warning", (m) => {
-    if (/participants' audio|Screen Recording/i.test(m)) { S.sysWarn = "system"; renderSysWarn(); return; }
-    if (/^MIC_(SILENT|QUIET)/.test(m)) { diagnoseMic(/^MIC_SILENT/.test(m) ? "silent" : "quiet"); return; }
-    const lost = /^CAPTURE_LOST:(mic|system)/.exec(m), back = /^CAPTURE_RESTORED:(mic|system)/.exec(m);
-    if (lost) { toast(lost[1] === "mic" ? "Lost the microphone. Reconnecting…" : "Lost call audio. Reconnecting…", 8000); return; }
-    if (back) { toast(back[1] === "mic" ? "Microphone is back" : "Call audio is back"); return; }
-    toast(m, 5000);
+  listen("warning", (m) => toast(m, 5000));
+  listen("capture", ({ kind, source }) => {
+    if (kind === "mic_silent") diagnoseMic("silent");
+    else if (kind === "mic_quiet") diagnoseMic("quiet");
+    else if (kind === "no_call_audio") {
+      if (S.perms?.system_audio !== "granted") { S.sysWarn = "system"; renderSysWarn(); }
+      else toast("Can't hear the other people on the call. Still trying…", 8000);
+    } else if (kind === "lost") toast(source === "mic" ? "Lost the microphone. Reconnecting…" : "Lost call audio. Reconnecting…", 8000);
+    else if (kind === "restored") {
+      toast(source === "mic" ? "Microphone is back" : "Call audio is back");
+      if (source === "system" && S.sysWarn === "system") { S.sysWarn = false; renderSysWarn(); }
+    }
   });
   listen("events-updated", () => loadEvents());
   listen("sync-status", () => { if (S.view === "settings") loadSync(); });
@@ -2062,7 +2066,7 @@ function wireEvents() {
     if (!S.settings.onboarded) { S.view = "onboarding"; S.vaults = await invoke("obsidian_vaults").catch(() => []); }
     render();
     renderBadge();
-    if (S.settings.onboarded && ["microphone", "system_audio", "calendar"].some((k) => S.perms[k] !== "granted")) openPermsSheet();
+    if (S.settings.onboarded && !permsReady()) openPermsSheet();
     invoke("rec_state");
     loadDevices();
     loadProviders(false).then(() => { renderBadge(); if (S.view !== "note") render(); });

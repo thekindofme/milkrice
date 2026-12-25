@@ -22,7 +22,12 @@ pub const SKILL_MD: &str = include_str!("../../../skills/milkrice/SKILL.md");
 const SERVER: &str = "milkrice";
 /// Lists which targets installed a shared skill folder, so uninstalling one keeps it for the rest.
 const OWNERS_FILE: &str = ".installed-by";
-const BREW_INSTALL: &str = "brew install --cask thekindofme/tap/milkrice";
+#[cfg(target_os = "macos")]
+const HOW_TO_INSTALL: &str = "brew install --cask thekindofme/tap/milkrice";
+#[cfg(not(target_os = "macos"))]
+const HOW_TO_INSTALL: &str = "https://github.com/thekindofme/milkrice/releases/latest";
+/// The file a login shell reads its PATH from.
+const PROFILE: &str = if cfg!(target_os = "macos") { "~/.zprofile" } else { "~/.profile" };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,8 +98,8 @@ pub struct Env {
     pub copilot_dir: PathBuf,
     /// `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`.
     pub opencode_dir: PathBuf,
-    /// Directories a Homebrew cask links `milkrice` into.
-    pub brew_bins: Vec<PathBuf>,
+    /// Directories a package manager puts `milkrice` in.
+    pub package_bins: Vec<PathBuf>,
     /// Folders that may hold Milkrice.app / Cursor.app / Visual Studio Code.app.
     pub app_dirs: Vec<PathBuf>,
     /// The milkrice-cli this process can link `~/.local/bin/milkrice` to.
@@ -121,7 +126,11 @@ impl Env {
             codex_dir: var("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             copilot_dir: var("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot")),
             opencode_dir: var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("opencode"),
-            brew_bins: vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()],
+            package_bins: if cfg!(target_os = "macos") {
+                vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()]
+            } else {
+                vec!["/usr/bin".into(), "/usr/local/bin".into()]
+            },
             app_dirs: vec!["/Applications".into(), home.join("Applications")],
             bundled_cli,
             search_path: crate::llm::shell_path().to_string(),
@@ -142,7 +151,7 @@ impl Env {
             codex_dir: home.join(".codex"),
             copilot_dir: home.join(".copilot"),
             opencode_dir: home.join(".config/opencode"),
-            brew_bins: vec![home.join("brew/bin")],
+            package_bins: vec![home.join("brew/bin")],
             app_dirs: vec![home.join("Applications")],
             bundled_cli: None,
             search_path: String::new(),
@@ -186,21 +195,22 @@ impl Env {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CliSource {
-    Homebrew,
+    /// Homebrew, or the Linux package.
+    Package,
     Local,
     App,
 }
 
-/// The `milkrice` command Homebrew linked, if the cask is installed.
-fn brew_link(env: &Env) -> Option<PathBuf> {
-    env.brew_bins.iter().map(|d| d.join("milkrice")).find(|p| p.is_file())
+/// The `milkrice` command a package manager installed.
+fn package_link(env: &Env) -> Option<PathBuf> {
+    env.package_bins.iter().map(|d| d.join("milkrice")).find(|p| p.is_file())
 }
 
-/// The most stable absolute path to run Milkrice by, in order: the Homebrew link, the
+/// The most stable absolute path to run Milkrice by, in order: the packaged command, the
 /// `~/.local/bin` link, then the binary inside the app bundle (which breaks if the app moves).
 pub fn resolve_command(env: &Env) -> Option<(PathBuf, CliSource)> {
-    if let Some(p) = brew_link(env) {
-        return Some((p, CliSource::Homebrew));
+    if let Some(p) = package_link(env) {
+        return Some((p, CliSource::Package));
     }
     let local = env.local_bin().join("milkrice");
     if local.is_file() {
@@ -239,16 +249,16 @@ fn path_hint(env: &Env) -> Option<String> {
     }
     let shown = env.show(dir).replacen('~', "$HOME", 1);
     Some(format!(
-        "{} isn't on your shell PATH, so typing `milkrice` in a terminal won't find it. MCP still works (it's registered with the full path). To fix it, run: echo 'export PATH=\"{shown}:$PATH\"' >> ~/.zprofile  then open a new terminal.",
+        "{} isn't on your shell PATH, so typing `milkrice` in a terminal won't find it. MCP still works (it's registered with the full path). To fix it, run: echo 'export PATH=\"{shown}:$PATH\"' >> {PROFILE}  then open a new terminal.",
         env.show(dir)
     ))
 }
 
-/// Put `milkrice` on PATH: nothing to do when Homebrew linked it, otherwise symlink
+/// Put `milkrice` on PATH: nothing to do when a package installed it, otherwise symlink
 /// `~/.local/bin/milkrice` to the bundled milkrice-cli.
 fn ensure_cli(env: &Env, log: &mut Log) -> Result<()> {
-    if let Some(p) = brew_link(env) {
-        log.same(format!("`milkrice` is on PATH via Homebrew ({})", p.display()));
+    if let Some(p) = package_link(env) {
+        log.same(format!("`milkrice` is already installed for every user ({})", p.display()));
         return Ok(());
     }
     let dir = env.local_bin();
@@ -258,7 +268,7 @@ fn ensure_cli(env: &Env, log: &mut Log) -> Result<()> {
         return Ok(());
     }
     let Some(target) = env.bundled_cli.as_ref().filter(|b| b.is_file()) else {
-        bail!("can't find the milkrice-cli binary to link. Install Milkrice first ({BREW_INSTALL}) or open the app once.");
+        bail!("can't find the milkrice-cli binary to link. Install Milkrice first ({HOW_TO_INSTALL}) or open the app once.");
     };
     if env.dry_run {
         log.did(format!("would link {} → {}", env.show(&link), target.display()));
@@ -290,8 +300,8 @@ fn remove_cli(env: &Env, log: &mut Log) -> Result<()> {
         Err(_) if link.exists() => log.warn(format!("{} isn't a link Milkrice made; left it alone", env.show(&link))),
         Err(_) => log.same(format!("{} isn't installed", env.show(&link))),
     }
-    if let Some(p) = brew_link(env) {
-        log.same(format!("{} belongs to Homebrew; remove it with `brew uninstall --cask milkrice`", p.display()));
+    if let Some(p) = package_link(env) {
+        log.same(format!("{} came with the installed Milkrice package; it goes when you uninstall that", p.display()));
     }
     Ok(())
 }
@@ -820,7 +830,7 @@ pub struct McpStatus {
 pub struct AgentStatus {
     pub target: Target,
     pub name: &'static str,
-    /// The agent seems to be installed on this Mac.
+    /// The agent seems to be installed on this computer.
     pub detected: bool,
     pub mcp: Option<McpStatus>,
     /// Skill files Milkrice installed for this agent that are present.
@@ -833,10 +843,10 @@ pub struct AgentStatus {
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub version: &'static str,
-    /// Absolute path agents are registered with (Homebrew link, ~/.local/bin link or app bundle).
+    /// Absolute path agents are registered with (packaged command, ~/.local/bin link or app bundle).
     pub command: Option<String>,
     pub command_source: Option<CliSource>,
-    /// `milkrice` is installed as a command (Homebrew or ~/.local/bin), not just inside the app.
+    /// `milkrice` is installed as a command (by a package or in ~/.local/bin), not just inside the app.
     pub cli_installed: bool,
     /// Its folder is on the user's shell PATH (None if unknown).
     pub on_path: Option<bool>,
@@ -1125,17 +1135,17 @@ mod tests {
     }
 
     #[test]
-    fn prefers_brew_then_local_then_app() {
+    fn prefers_package_then_local_then_app() {
         let s = sandbox();
         let env = &s.env;
         let (p, src) = resolve_command(env).unwrap();
         assert_eq!((p, src), (env.bundled_cli.clone().unwrap(), CliSource::App));
         install(env, Target::Cli).unwrap();
         assert_eq!(resolve_command(env).unwrap().1, CliSource::Local);
-        let brew = env.brew_bins[0].join("milkrice");
+        let brew = env.package_bins[0].join("milkrice");
         std::fs::create_dir_all(brew.parent().unwrap()).unwrap();
         std::fs::write(&brew, "").unwrap();
-        assert_eq!(resolve_command(env).unwrap(), (brew, CliSource::Homebrew));
+        assert_eq!(resolve_command(env).unwrap(), (brew, CliSource::Package));
     }
 
     #[test]
@@ -1152,10 +1162,10 @@ mod tests {
     }
 
     #[test]
-    fn brew_users_get_no_local_link() {
+    fn package_users_get_no_local_link() {
         let s = sandbox();
         let env = &s.env;
-        let brew = env.brew_bins[0].join("milkrice");
+        let brew = env.package_bins[0].join("milkrice");
         std::fs::create_dir_all(brew.parent().unwrap()).unwrap();
         std::fs::write(&brew, "").unwrap();
         install(env, Target::Cursor).unwrap();

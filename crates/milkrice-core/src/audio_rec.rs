@@ -1,4 +1,5 @@
-//! Opt-in local recording of a meeting, 48 kHz stereo, saved as AAC (.m4a, ~58 MB/hour) next to the transcript so moments can be replayed.
+//! Opt-in local recording of a meeting, 48 kHz stereo, compressed (see `recording_file`,
+//! ~58 MB/hour) next to the transcript so moments can be replayed.
 //! Transcription keeps using its own 16 kHz stream; this one is for listening.
 //!
 //! Both sides are written as they arrive, kept in step (a gap on one side becomes silence), and
@@ -10,17 +11,21 @@
 //! kept separately in `<offset>.peaks.json` for the playback timeline. Recordings made before
 //! this have you only on the left channel and the call only on the right.
 use crate::audio::RECORD_RATE;
+use crate::session::GAP;
+use crate::recording_file::{self, decode_to_wav, sample_rate, BITRATE};
 use crate::types::{AudioSource, SAMPLE_RATE};
 use aec3::nodes::audio::AudioFormat;
 use aec3::pipelines::linear::{self, LinearPipeline};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+type WavFile = hound::WavWriter<std::io::BufWriter<std::fs::File>>;
 
 pub struct AudioRecorder {
     base: PathBuf,
-    out: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
+    out: WavFile,
     /// Not yet written, per source (index = `AudioSource as usize`), at `RECORD_RATE`.
     queue: [VecDeque<f32>; 2],
     /// Last sample per source, for upsampling streams that come without a 48 kHz copy.
@@ -35,9 +40,16 @@ pub struct AudioRecorder {
     /// Per-side loudness outline, built while writing (the file itself mixes the sides).
     peaks: Peaks,
     peak_acc: (f64, f64, usize),
-    /// First write error (e.g. disk full): writing stops and `finish` reports it.
-    failed: Option<String>,
+    /// A write failed, which ends the file there.
+    stopped: bool,
+    /// Why it stopped, until it is reported.
+    error: Option<anyhow::Error>,
+    /// Sample frames in the file so far.
+    written: u32,
 }
+
+/// WAV sizes are 32-bit, which 48 kHz stereo reaches after a little over 6 hours.
+const MAX_WRITTEN: u32 = 6 * 3600 * RECORD_RATE;
 
 /// Stereo placement of each side: (left gain, right gain). Both voices in both speakers, you a
 /// little to the left and the call a little to the right, so overlapping talk stays easy to
@@ -49,16 +61,8 @@ fn spec() -> hound::WavSpec {
     hound::WavSpec { channels: 2, sample_rate: RECORD_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int }
 }
 
-/// AAC bitrate for the stereo file (64 kbps per side).
-const AAC_BITRATE: &str = "128000";
-
 /// Echo canceller frame: 10 ms.
 const FRAME: usize = (RECORD_RATE / 100) as usize;
-
-/// Captures deliver every ~100 ms. A source silent for longer than this had a gap (a capture
-/// restarted, or call audio only just started): on its return it is padded with silence up to
-/// the other side so both stay in time.
-const GAP: Duration = Duration::from_millis(400);
 
 /// A side that never shows up (no call audio at all) is filled in once the other is this far
 /// ahead, so the recording keeps being written.
@@ -101,9 +105,9 @@ impl AudioRecorder {
         if let Some(dir) = base.parent() {
             anyhow::ensure!(!dir.is_symlink(), "recording directory is a symbolic link");
             std::fs::create_dir_all(dir)?;
+            check_space(dir)?;
         }
-        // In progress under a name `recordings` skips until it is finished. A file left by a
-        // crash is replaced: nothing reads it, and resuming the meeting reuses its offset.
+        // In progress under a name `recordings` skips until it is finished.
         let partial = base.with_extension("rec.wav");
         anyhow::ensure!(!partial.is_symlink(), "recording file is a symbolic link");
         let raw = std::fs::File::create(partial)?;
@@ -120,18 +124,26 @@ impl AudioRecorder {
             cleaned: vec![0.0; FRAME],
             peaks: Peaks { step_ms: PEAK_STEP_MS, mic: Vec::new(), call: Vec::new(), layout: LAYOUT_MIX.into(), sides: true },
             peak_acc: (0.0, 0.0, 0),
-            failed: None,
+            stopped: false,
+            error: None,
+            written: 0,
         })
     }
 
-    /// `samples` is the 16 kHz transcription stream, `hires` the 48 kHz copy (preferred).
-    pub fn write(&mut self, source: AudioSource, samples: &[f32], hires: &[f32]) {
-        self.write_at(source, samples, hires, Instant::now())
+    /// `samples` is the 16 kHz transcription stream, `hires` the 48 kHz copy (preferred). An error
+    /// is reported once and ends the recording there; what was written before it is kept.
+    pub fn write(&mut self, source: AudioSource, samples: &[f32], hires: &[f32]) -> Result<()> {
+        self.write_at(source, samples, hires, Instant::now());
+        self.error.take().map_or(Ok(()), Err)
     }
 
     fn write_at(&mut self, source: AudioSource, samples: &[f32], hires: &[f32], now: Instant) {
+        if self.stopped {
+            return;
+        }
         let i = source as usize;
         let other = 1 - i;
+        // Back after a gap: filled with silence up to the other side, so both stay in step.
         let returning = self.seen[i].is_none_or(|t| now.duration_since(t) > GAP);
         self.seen[i] = Some(now);
         if returning && self.queue[other].len() > self.queue[i].len() {
@@ -157,7 +169,7 @@ impl AudioRecorder {
     /// Write every complete 10 ms frame both sides have.
     fn drain(&mut self) {
         let (mic, sys) = (AudioSource::Mic as usize, AudioSource::System as usize);
-        while self.queue[mic].len() >= FRAME && self.queue[sys].len() >= FRAME {
+        while !self.stopped && self.queue[mic].len() >= FRAME && self.queue[sys].len() >= FRAME {
             for (d, s) in self.mic_frame.iter_mut().zip(self.queue[mic].drain(..FRAME)) {
                 *d = s;
             }
@@ -173,17 +185,12 @@ impl AudioRecorder {
                 }
             }
             let (a, b, n) = &mut self.peak_acc;
+            if let Err(e) = write_frame(&mut self.out, &self.base, &mut self.written, left, &self.sys_frame) {
+                self.error = Some(e);
+                self.stopped = true;
+                return;
+            }
             for (m, c) in left.iter().zip(&self.sys_frame) {
-                if self.failed.is_none() {
-                    let w = self
-                        .out
-                        .write_sample(to_i16(m * MIC_PAN.0 + c * CALL_PAN.0))
-                        .and_then(|_| self.out.write_sample(to_i16(m * MIC_PAN.1 + c * CALL_PAN.1)));
-                    if let Err(e) = w {
-                        log::warn!("audio recording stopped growing: {e}");
-                        self.failed = Some(e.to_string());
-                    }
-                }
                 *a += (*m as f64).powi(2);
                 *b += (*c as f64).powi(2);
             }
@@ -196,7 +203,7 @@ impl AudioRecorder {
         }
     }
 
-    /// Close and compress. Returns the .m4a path (or the .wav if AAC encoding isn't available).
+    /// Close and compress. Returns the file's path.
     pub fn finish(mut self) -> Result<PathBuf> {
         // Pad the shorter side (to a whole frame) so the tail is written too.
         let longest = self.queue.iter().map(|q| q.len()).max().unwrap_or(0).div_ceil(FRAME) * FRAME;
@@ -214,30 +221,105 @@ impl AudioRecorder {
         if let Err(e) = save_peaks(&self.base, &self.peaks) {
             log::warn!("could not cache recording peaks: {e}");
         }
-        let raw = self.base.with_extension("rec.wav");
-        let m4a = self.base.with_extension("m4a");
-        let ok = !m4a.is_symlink() && std::process::Command::new("/usr/bin/afconvert")
-            .args(["-f", "m4af", "-d", "aac", "-b", AAC_BITRATE])
-            .arg(&raw)
-            .arg(&m4a)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let saved = if ok && m4a.is_file() {
-            let _ = std::fs::remove_file(&raw);
-            m4a
-        } else {
-            log::warn!("AAC encoding unavailable; keeping WAV recording");
-            let wav = self.base.with_extension("wav");
-            std::fs::rename(&raw, &wav)?;
-            wav
-        };
-        // What was written is kept, but the caller hears that the end is missing.
-        if let Some(e) = self.failed {
-            anyhow::bail!("recording is incomplete ({e}); kept what was saved at {}", saved.display());
-        }
-        Ok(saved)
+        let saved = compress(&self.base)?;
+        self.error.map_or(Ok(saved), Err)
     }
+}
+
+/// Mix one 10 ms frame into the file. The sizes in its header are brought up to date every second,
+/// so what a crash or power cut leaves behind can be read.
+fn write_frame(out: &mut WavFile, base: &Path, written: &mut u32, mic: &[f32], call: &[f32]) -> Result<()> {
+    anyhow::ensure!(*written < MAX_WRITTEN, "a recording can be 6 hours long");
+    for (m, c) in mic.iter().zip(call) {
+        out.write_sample(to_i16(m * MIC_PAN.0 + c * CALL_PAN.0))?;
+        out.write_sample(to_i16(m * MIC_PAN.1 + c * CALL_PAN.1))?;
+    }
+    *written += FRAME as u32;
+    if written.is_multiple_of(RECORD_RATE) {
+        out.flush()?;
+        check_space(&base.with_extension("rec.wav"))?;
+    }
+    Ok(())
+}
+
+/// Kept audio leaves this much of the disk free: the transcript needs room to go on.
+const KEEP_FREE: u64 = 200 << 20;
+
+fn check_space(path: &Path) -> Result<()> {
+    let disk = rustix::fs::statvfs(path).context("checking the free disk space")?;
+    anyhow::ensure!(disk.f_bavail.saturating_mul(disk.f_frsize) >= KEEP_FREE, "the disk is almost full");
+    Ok(())
+}
+
+/// Turn the closed `<base>.rec.wav` into the kept file: compressed, or as it is if that fails.
+fn compress(base: &Path) -> Result<PathBuf> {
+    let raw = base.with_extension("rec.wav");
+    let packed = base.with_extension(recording_file::EXTENSION);
+    let encoded = if packed.is_symlink() {
+        Err(anyhow::anyhow!("recording file is a symbolic link"))
+    } else {
+        recording_file::encode(&raw, &packed, BITRATE)
+    };
+    if let Err(e) = encoded {
+        log::warn!("couldn't compress the recording, keeping it as WAV: {e:#}");
+        let wav = base.with_extension("wav");
+        std::fs::rename(&raw, &wav)?;
+        if !packed.is_symlink() {
+            // A half-written file would be listed next to the WAV. Usually there is none.
+            let _ = std::fs::remove_file(&packed);
+        }
+        return Ok(wav);
+    }
+    // Left behind it would only be compressed again at the next launch.
+    let _ = std::fs::remove_file(&raw);
+    Ok(packed)
+}
+
+/// A recording whose app was killed before it could finish.
+pub struct Unfinished {
+    pub meeting_id: String,
+    /// Where it ends in the meeting.
+    pub end_ms: u64,
+    base: PathBuf,
+}
+
+impl Unfinished {
+    /// Compress what was saved, as the end of the recording would have.
+    pub fn finish(self) -> Result<PathBuf> {
+        // The mix can't be taken apart again, so its outline has no sides.
+        save_peaks(&self.base, &decode_peaks(&self.base.with_extension("rec.wav"), false)?)?;
+        compress(&self.base)
+    }
+}
+
+/// Recordings an earlier run left unfinished. Only the process that records may ask, before it
+/// starts to.
+pub fn unfinished() -> Vec<Unfinished> {
+    unfinished_in(&crate::paths::audio_dir())
+}
+
+fn unfinished_in(root: &Path) -> Vec<Unfinished> {
+    let mut found = Vec::new();
+    for meeting in meeting_dirs(root) {
+        let Some(meeting_id) = meeting.file_name().to_str().filter(|id| valid_id(id)).map(str::to_string) else { continue };
+        for file in std::fs::read_dir(meeting.path()).into_iter().flatten().filter_map(Result::ok) {
+            let path = file.path();
+            let offset = path.file_name().and_then(|n| n.to_str()?.strip_suffix(".rec.wav")?.parse::<u64>().ok());
+            let Some(offset) = offset.filter(|_| file.file_type().is_ok_and(|t| t.is_file())) else { continue };
+            match hound::WavReader::open(&path) {
+                Ok(r) if r.duration() > 0 => found.push(Unfinished {
+                    meeting_id: meeting_id.clone(),
+                    end_ms: offset + r.duration() as u64 * 1000 / RECORD_RATE as u64,
+                    base: meeting.path().join(offset.to_string()),
+                }),
+                // Usually cut off within its first second. Kept: it is the user's audio, and
+                // retention clears it.
+                Ok(_) => log::warn!("nothing readable in {}", path.display()),
+                Err(e) => log::warn!("can't read {}: {e}", path.display()),
+            }
+        }
+    }
+    found
 }
 
 /// Meeting ids are UUIDs; anything else must never be joined onto a path.
@@ -264,7 +346,7 @@ fn recordings_in(dir: &Path) -> Vec<(u64, PathBuf)> {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
-        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("m4a") | Some("wav")))
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("m4a" | "opus" | "wav")))
         .filter_map(|p| {
             let offset = p.file_stem()?.to_str()?.parse::<u64>().ok()?;
             Some((offset, p))
@@ -381,29 +463,12 @@ fn decode_peaks(path: &Path, split: bool) -> Result<Peaks> {
     result
 }
 
-/// Decode any recording to 16-bit WAV (optionally resampled) with the system's converter.
-fn decode_to_wav(src: &Path, dst: &Path, rate: Option<u32>) -> Result<()> {
-    let fmt = match rate {
-        Some(r) => format!("LEI16@{r}"),
-        None => "LEI16".into(),
-    };
-    let ok = std::process::Command::new("/usr/bin/afconvert")
-        .args(["-f", "WAVE", "-d", &fmt])
-        .arg(src)
-        .arg(dst)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    anyhow::ensure!(ok, "could not decode {}", src.display());
-    Ok(())
-}
-
 /// Convert a recording made with you on the left channel and the call on the right into the
 /// current layout (both voices in both channels), keeping the original next to it as
 /// `<offset>.split.<ext>`. Writes the per-side outline first, while the sides are still apart.
 /// Returns false when the file already has the current layout.
 pub fn remix_split_recording(path: &Path) -> Result<bool> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4a").to_string();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or(recording_file::EXTENSION).to_string();
     // Left over from a conversion that was interrupted (app quit): start again.
     for t in ["remix.src.wav", "remix.tmp.wav", &format!("remix.{ext}")] {
         let _ = std::fs::remove_file(path.with_extension(t));
@@ -438,20 +503,13 @@ pub fn remix_split_recording(path: &Path) -> Result<bool> {
         }
         w.finalize()?;
         // Keep the original's quality class: old 16 kHz files were 64 kbps.
-        let bitrate = if spec.sample_rate >= 44_100 { AAC_BITRATE } else { "64000" };
+        let bitrate = if spec.sample_rate >= 44_100 { BITRATE } else { BITRATE / 2 };
         let out = path.with_extension(format!("remix.{ext}"));
-        let ok = if ext == "m4a" {
-            std::process::Command::new("/usr/bin/afconvert")
-                .args(["-f", "m4af", "-d", "aac", "-b", bitrate])
-                .arg(&mixed)
-                .arg(&out)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+        if ext == "wav" {
+            std::fs::copy(&mixed, &out)?;
         } else {
-            std::fs::copy(&mixed, &out).is_ok()
-        };
-        anyhow::ensure!(ok && out.is_file(), "encoding the remix failed");
+            recording_file::encode(&mixed, &out, bitrate).context("encoding the remix failed")?;
+        }
         // Keep the file's date so retention still counts from when it was recorded.
         if let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) {
             if let Ok(f) = std::fs::File::options().write(true).open(&out) {
@@ -483,13 +541,6 @@ fn is_unmarked_mix(path: &Path) -> bool {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .is_some_and(|d| d.as_secs() >= MIX_SINCE_UNIX);
     newer && sample_rate(path).is_some_and(|r| r >= 44_100)
-}
-
-fn sample_rate(path: &Path) -> Option<u32> {
-    let out = std::process::Command::new("/usr/bin/afinfo").arg(path).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.trim_start().starts_with("Data format:"))?;
-    line.split(',').find_map(|part| part.trim().strip_suffix(" Hz")?.trim().parse().ok())
 }
 
 fn meeting_dirs(root: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
@@ -555,50 +606,10 @@ pub fn usage_bytes() -> u64 {
         .sum()
 }
 
-#[test]
-fn recordings_skip_links_and_unfinished_files() {
-    use std::os::unix::fs::symlink;
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("abc");
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("10.wav"), b"audio").unwrap();
-    std::fs::write(dir.join("20.rec.wav"), b"pending").unwrap();
-    symlink(dir.join("10.wav"), dir.join("30.wav")).unwrap();
-    let link = root.path().join("def");
-    symlink(&dir, &link).unwrap();
-    assert_eq!(meeting_dirs(root.path()).count(), 1);
-    assert!(recordings_in(&link).is_empty());
-    assert_eq!(recordings_in(&dir), vec![(10, dir.join("10.wav"))]);
-    assert!(AudioRecorder::create(&link.join("10")).is_err());
-}
-
-#[test]
-fn recording_starts_over_a_file_left_by_a_crash() {
-    let root = tempfile::tempdir().unwrap();
-    let base = root.path().join("abc").join("0");
-    std::fs::create_dir(root.path().join("abc")).unwrap();
-    std::fs::write(base.with_extension("rec.wav"), b"left by a crash").unwrap();
-    assert!(AudioRecorder::create(&base).is_ok());
-}
-
-#[test]
-fn recordings_can_live_behind_a_linked_audio_folder() {
-    use std::os::unix::fs::symlink;
-    let real = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().join("audio");
-    symlink(real.path(), &root).unwrap();
-    let dir = root.join("abc");
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("10.wav"), b"audio").unwrap();
-    assert_eq!(meeting_dirs(&root).count(), 1);
-    assert!(AudioRecorder::create(&dir.join("20")).is_ok());
-}
-
-// The recorder encodes and decodes with macOS's afconvert.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
@@ -606,13 +617,7 @@ mod tests {
 
     fn read_stereo(p: &Path) -> (Vec<f32>, Vec<f32>) {
         let raw = p.with_extension("check.wav");
-        assert!(std::process::Command::new("/usr/bin/afconvert")
-            .args(["-f", "WAVE", "-d", "LEI16"])
-            .arg(p)
-            .arg(&raw)
-            .status()
-            .unwrap()
-            .success());
+        decode_to_wav(p, &raw, None).unwrap();
         let mut r = hound::WavReader::open(&raw).unwrap();
         let v: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
         (v.iter().step_by(2).copied().collect(), v.iter().skip(1).step_by(2).copied().collect())
@@ -663,7 +668,8 @@ mod tests {
         let sec = RECORD_RATE as usize;
         let block = sec / 10;
         let quiet = vec![0.0f32; block];
-        let loud = vec![0.5f32; block];
+        // A tone: compression drops a constant level, which nobody can hear.
+        let loud: Vec<f32> = (0..block).map(|i| (i as f32 * 0.03).sin() * 0.7).collect();
         // 3 s of call audio; the mic delivers its first second, then nothing for 1 s, then a
         // loud final second.
         let t0 = Instant::now();
@@ -712,7 +718,7 @@ mod tests {
 
         // A both-speakers recording from before peaks.json had a layout is left alone.
         let t = Instant::now();
-        let rec = dir.join("5").with_extension("m4a");
+        let rec = dir.join("5").with_extension(recording_file::EXTENSION);
         let mut r = AudioRecorder::create(&dir.join("5")).unwrap();
         r.write_at(AudioSource::Mic, &[], &[0.2; 48_000], t);
         r.write_at(AudioSource::System, &[], &[0.2; 48_000], t);
@@ -722,7 +728,7 @@ mod tests {
         v.as_object_mut().unwrap().remove("layout");
         std::fs::write(&cache, serde_json::to_vec(&v).unwrap()).unwrap();
         assert!(!remix_split_recording(&rec).unwrap(), "a mixed recording was mixed again");
-        assert!(!rec.with_extension("split.m4a").exists());
+        assert!(!rec.with_extension(format!("split.{}", recording_file::EXTENSION)).exists());
         assert_eq!(read_peaks_cache(&rec).unwrap().layout, LAYOUT_MIX);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -751,5 +757,60 @@ mod tests {
         assert!(after < 115.0, "echo still at level {after} ({:?})", &p.mic[40..60]);
         assert!(avg(&p.call[40..60]) > 150.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Killed mid-meeting: what was recorded is still there at the next launch.
+    #[test]
+    fn a_recording_cut_off_by_a_crash_is_finished_later() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("abc");
+        let mut r = AudioRecorder::create(&dir.join("5000")).unwrap();
+        let t = Instant::now();
+        for _ in 0..35 {
+            r.write_at(AudioSource::Mic, &[], &[0.2; 4800], t);
+            r.write_at(AudioSource::System, &[], &[0.1; 4800], t);
+        }
+        std::mem::forget(r);
+        std::fs::write(dir.join("9000.rec.wav"), b"").unwrap();
+
+        let mut left = unfinished_in(root.path());
+        assert_eq!(left.len(), 1, "a file with nothing in it isn't a recording");
+        let cut = left.remove(0);
+        assert_eq!((cut.meeting_id.as_str(), cut.end_ms), ("abc", 8000));
+        let kept = cut.finish().unwrap();
+        assert_eq!(recordings_in(&dir), vec![(5000, kept.clone())]);
+        assert!(!remix_split_recording(&kept).unwrap(), "taken for a recording in the old layout");
+        assert!(unfinished_in(root.path()).is_empty());
+    }
+
+    #[test]
+    fn recordings_skip_links_and_unfinished_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("abc");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("10.wav"), b"audio").unwrap();
+        std::fs::write(dir.join("20.rec.wav"), b"pending").unwrap();
+        symlink(dir.join("10.wav"), dir.join("30.wav")).unwrap();
+        let link = root.path().join("def");
+        symlink(&dir, &link).unwrap();
+        assert_eq!(meeting_dirs(root.path()).count(), 1);
+        assert!(recordings_in(&link).is_empty());
+        assert_eq!(recordings_in(&dir), vec![(10, dir.join("10.wav"))]);
+        assert!(AudioRecorder::create(&link.join("10")).is_err());
+    }
+
+    #[test]
+    fn recordings_can_live_behind_a_linked_audio_folder() {
+        use std::os::unix::fs::symlink;
+        let real = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("audio");
+        symlink(real.path(), &root).unwrap();
+        let dir = root.join("abc");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("10.wav"), b"audio").unwrap();
+        assert_eq!(meeting_dirs(&root).count(), 1);
+        assert!(AudioRecorder::create(&dir.join("20")).is_ok());
     }
 }

@@ -1,13 +1,13 @@
 //! Meeting detection without calendar: is another app using the mic, and which meeting apps run.
 
-/// True when any process is using the default input device (CoreAudio
+/// True when any process is using a microphone (macOS: CoreAudio
 /// kAudioDevicePropertyDeviceIsRunningSomewhere). Includes us when we are recording.
 pub fn mic_in_use() -> bool {
     imp::mic_in_use()
 }
 
-/// True when any process is playing through the default output device. While nothing plays,
-/// ScreenCaptureKit may deliver no audio buffers at all, so a gap then isn't a lost stream.
+/// True when any process is playing sound. While nothing plays, the call-audio capture may
+/// deliver no buffers at all, so a gap then isn't a lost stream.
 pub fn output_in_use() -> bool {
     imp::output_in_use()
 }
@@ -17,23 +17,27 @@ pub fn running_meeting_apps() -> Vec<String> {
     imp::running_meeting_apps()
 }
 
-/// If the mic is in use and a known meeting app is running, the name of the first such app.
+/// The meeting app that seems to be using the mic. Linux knows which app records; elsewhere it
+/// is the first known meeting app running while the mic is in use.
 pub fn meeting_app_using_mic() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        return meeting_app_capturing_input().flatten();
+    }
     if !mic_in_use() {
         return None;
     }
     running_meeting_apps().into_iter().next()
 }
 
-/// The known meeting app that is itself capturing audio input right now, using CoreAudio's
-/// per-process attribution (macOS 14.2+). Unlike `meeting_app_using_mic`, Milkrice's own
+/// The known meeting app that is itself capturing audio input right now, from CoreAudio's
+/// per-process attribution (macOS 14.2+) or the Linux sound server. Unlike `meeting_app_using_mic`, Milkrice's own
 /// recording doesn't count. `None` when per-process attribution isn't available.
 pub fn meeting_app_capturing_input() -> Option<Option<String>> {
     imp::meeting_app_capturing_input()
 }
 
 /// Meeting app name for a process bundle id, including helper processes ("<app id>.<helper>").
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only called from macOS code"))]
+#[cfg(target_os = "macos")]
 fn meeting_app_for_process(bundle_id: &str) -> Option<&'static str> {
     meeting_app_name(bundle_id).or_else(|| {
         let (parent, _) = bundle_id.rsplit_once('.')?;
@@ -42,7 +46,8 @@ fn meeting_app_for_process(bundle_id: &str) -> Option<&'static str> {
 }
 
 /// Map a bundle identifier to a meeting app display name.
-pub fn meeting_app_name(bundle_id: &str) -> Option<&'static str> {
+#[cfg(target_os = "macos")]
+fn meeting_app_name(bundle_id: &str) -> Option<&'static str> {
     Some(match bundle_id {
         "us.zoom.xos" => "Zoom",
         "com.microsoft.teams2" | "com.microsoft.teams" => "Microsoft Teams",
@@ -210,22 +215,69 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    use crate::pulse::{Server, Streams};
+
+    /// None when there is no sound server to ask.
+    fn streams() -> Option<Streams> {
+        Server::connect(false)
+            .and_then(|mut s| s.streams())
+            .inspect_err(|e| log::debug!("cannot tell which apps use sound: {e:#}"))
+            .ok()
+    }
+
     pub fn mic_in_use() -> bool {
-        false
+        streams().is_some_and(|s| !s.mic_users.is_empty())
     }
-    pub fn running_meeting_apps() -> Vec<String> {
-        Vec::new()
-    }
-    pub fn meeting_app_capturing_input() -> Option<Option<String>> {
-        None
-    }
+
     pub fn output_in_use() -> bool {
-        false
+        streams().is_some_and(|s| s.playing)
+    }
+
+    pub fn meeting_app_capturing_input() -> Option<Option<String>> {
+        Some(streams()?.mic_users.iter().flatten().find_map(|id| meeting_app(id)).map(str::to_string))
+    }
+
+    /// Meeting app for a program name, Flatpak app id, or the name an app gives its sound streams.
+    /// Browsers aren't here: a browser using the mic says nothing about which site it is.
+    pub(super) fn meeting_app(id: &str) -> Option<&'static str> {
+        Some(match id.to_ascii_lowercase().as_str() {
+            "zoom" | "zoom.real" | "zoom voiceengine" | "us.zoom.zoom" => "Zoom",
+            "teams-for-linux" | "teams" | "com.github.ismaelmartinez.teams_for_linux" => "Microsoft Teams",
+            "ciscocollabhost" | "com.cisco.webex" | "webex" => "Webex",
+            "slack" | "com.slack.slack" => "Slack",
+            "discord" | "discordcanary" | "discordptb" | "vesktop" | "com.discordapp.discord" | "dev.vencord.vesktop" => "Discord",
+            _ => return None,
+        })
+    }
+
+    pub fn running_meeting_apps() -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        for p in processes.filter(|p| p.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))) {
+            // A process that ended since the listing has no name any more.
+            let Ok(name) = std::fs::read_to_string(p.path().join("comm")) else { continue };
+            if let Some(app) = meeting_app(name.trim()).filter(|a| !out.iter().any(|o| o == a)) {
+                out.push(app.to_string());
+            }
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_names_map_to_their_app() {
+        for (id, app) in [("zoom", "Zoom"), ("ZOOM VoiceEngine", "Zoom"), ("Discord", "Discord"), ("com.slack.Slack", "Slack"), ("CiscoCollabHost", "Webex")] {
+            assert_eq!(super::imp::meeting_app(id), Some(app), "{id}");
+        }
+        for id in ["firefox", "chrome", "Milkrice", "com.yasithfernando.milkrice"] {
+            assert_eq!(super::imp::meeting_app(id), None, "{id}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn helper_processes_map_to_their_app() {
         assert_eq!(super::meeting_app_for_process("us.zoom.xos"), Some("Zoom"));

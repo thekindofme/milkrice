@@ -1,4 +1,5 @@
-//! Commands invoked from the UI. Long work runs on blocking threads so the UI never stalls.
+//! Commands invoked from the UI. A plain command runs on the main thread and freezes the window
+//! while it does, so whatever can wait (devices, the keyring, processes) is `async`.
 use crate::state::{AppState, HiddenEvent, Settings};
 use crate::{recorder, scheduler};
 
@@ -57,7 +58,7 @@ pub fn save_settings(app: AppHandle, state: State<AppState>, mut settings: Setti
 }
 
 /// Status of every permission Milkrice uses, for the guided permissions panel.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn permissions(app: AppHandle) -> Value {
     use milkrice_core::permissions::{status, Permission};
     use tauri_plugin_notification::{NotificationExt, PermissionState};
@@ -110,7 +111,7 @@ pub async fn grant_permission(app: AppHandle, kind: String) -> R<Value> {
         // automatically once it has asked.
         if p == Permission::SystemAudio {
             if let Some(b) = bundle_path() {
-                let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(b).spawn();
+                let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(b).spawn(); // the Settings pane is enough
             }
         }
         opened = true;
@@ -133,6 +134,16 @@ pub fn open_permission_settings(kind: String) -> R<()> {
     open_settings(p).map_err(e)
 }
 
+#[tauri::command]
+pub async fn revoke_calendar_access(app: AppHandle) -> R<()> {
+    blocking(move || {
+        milkrice_core::calendar::revoke_access()?;
+        scheduler::refresh_events(&app);
+        Ok(())
+    })
+    .await
+}
+
 /// Screen & System Audio Recording only takes effect after a relaunch.
 #[tauri::command]
 pub fn restart_app(app: AppHandle) {
@@ -140,7 +151,7 @@ pub fn restart_app(app: AppHandle) {
     app.restart();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn input_devices() -> Vec<String> {
     audio::list_input_devices()
 }
@@ -189,10 +200,12 @@ pub async fn set_mic(app: AppHandle, device: Option<String>) -> R<()> {
 }
 
 /// Live input level for the picker, emitted as "mic-test" events (~12/s) until stopped.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mic_test(app: AppHandle, device: Option<String>, on: bool) -> R<()> {
     let state = app.state::<AppState>();
-    if let Some(h) = state.mic_test.lock().take() {
+    // Held throughout, so switching off can't overtake a device that is still opening.
+    let mut running = state.mic_test.lock();
+    if let Some(h) = running.take() {
         h.stop();
     }
     if !on {
@@ -200,7 +213,8 @@ pub fn mic_test(app: AppHandle, device: Option<String>, on: bool) -> R<()> {
     }
     let (tx, rx) = milkrice_core::bounded::<milkrice_core::AudioFrame>(32);
     let handle = audio::start_mic(device.filter(|d| !d.is_empty()), tx).map_err(e)?;
-    *state.mic_test.lock() = Some(handle);
+    *running = Some(handle);
+    let app = app.clone();
     std::thread::spawn(move || {
         let mut peak = 0f32;
         let mut last = std::time::Instant::now();
@@ -343,7 +357,7 @@ pub fn hidden_events(state: State<AppState>) -> Vec<HiddenEvent> {
     state.settings().hidden_events.into_iter().filter(|h| h.start.is_none_or(|t| t > cutoff)).rev().collect()
 }
 
-/// Hide a calendar event from Coming up, the menu bar, nudges and auto-record: the whole
+/// Hide a calendar event from Coming up, the tray menu, nudges and auto-record: the whole
 /// recurring series, or just this occurrence.
 #[tauri::command]
 pub fn hide_event(app: AppHandle, state: State<AppState>, event_id: String, series: bool) -> R<HiddenEvent> {
@@ -611,12 +625,12 @@ pub fn update_segment(state: State<AppState>, id: i64, text: String) -> R<()> {
     state.store.update_segment_text(id, &text).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_meeting(app: AppHandle, state: State<AppState>, id: String) -> R<()> {
     if state.recording.lock().as_ref().map(|r| r.meeting_id == id).unwrap_or(false) {
         recorder::stop_and_wait(&app, std::time::Duration::from_secs(20));
     }
-    let _ = milkrice_core::audio_rec::delete_recordings(&id);
+    milkrice_core::audio_rec::delete_recordings(&id).map_err(e)?;
     state.store.delete_meeting(&id).map_err(e)
 }
 
@@ -895,15 +909,8 @@ pub async fn ask_all(app: AppHandle, question: String) -> R<String> {
 // ------------------------------------------------------------------ agents (CLI, MCP, skill)
 // The logic lives in milkrice_core::agents_install, shared with `milkrice agents …`.
 
-/// The milkrice-cli shipped next to this app's binary.
-pub fn cli_path() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let p = exe.parent()?.join("milkrice-cli");
-    p.is_file().then_some(p)
-}
-
 fn agents_env() -> agents_install::Env {
-    agents_install::Env::from_system(cli_path())
+    agents_install::Env::from_system(crate::cli::shipped())
 }
 
 #[tauri::command]
@@ -973,11 +980,11 @@ pub async fn open_in_obsidian(app: AppHandle, id: String) -> R<()> {
             _ => format!("%{b:02X}"),
         }).collect::<String>()
     );
-    let ok = std::process::Command::new("/usr/bin/open").arg(&url).status().map(|s| s.success()).unwrap_or(false);
-    if !ok {
-        let _ = std::process::Command::new("/usr/bin/open").arg(&path).status();
-    }
-    Ok(())
+    blocking(move || {
+        anyhow::ensure!(crate::open::open(&url) || crate::open::open(&path), "No app is set up to open {}", path.display());
+        Ok(())
+    })
+    .await
 }
 
 // ------------------------------------------------------------------ export
@@ -1064,7 +1071,7 @@ pub fn sync_now() {
     crate::sync::wake()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_leave() -> R<()> {
     crate::sync::leave().map_err(e)
 }
