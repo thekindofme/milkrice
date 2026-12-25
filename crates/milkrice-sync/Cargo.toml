@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 # The `milkrice-sync` command (pairing, sync loop, notes for the iPhone). Pulls in milkrice-core.
-desktop = ["dep:milkrice-core", "dep:chrono", "dep:rusqlite", "dep:qrcode", "dep:security-framework", "dep:dirs"]
+desktop = ["dep:milkrice-core", "dep:chrono", "dep:qrcode", "dep:security-framework", "dep:dirs"]
 
 [dependencies]
 anyhow = "1"
@@ -25,7 +25,6 @@ hex = "0.4"
 zeroize = "1"
 chrono = { version = "0.4", optional = true }
 milkrice-core = { path = "../milkrice-core", optional = true }
-rusqlite = { workspace = true, optional = true }
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 dirs = { version = "6", optional = true }
 
@@ -45,6 +44,11 @@ required-features = ["desktop"]
 [[test]]
 name = "desktop_state"
 path = "tests/desktop_state.rs"
+required-features = ["desktop"]
+
+[[test]]
+name = "desktop_delete"
+path = "tests/desktop_delete.rs"
 required-features = ["desktop"]
 
 [dev-dependencies]

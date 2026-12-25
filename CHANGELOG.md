@@ -7,6 +7,8 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 - The transcript stays quick during long recordings: a new line is added on its own instead of redrawing every line, and text you have selected stays selected
 - Fix: Parakeet v2, Parakeet v3, Canary 180M Flash and Canary 1B v2 failed to download with "HTTP 404" after their publisher reorganized the files. The models are the same, so ones you already have are kept
 - Fix: the speaker-identification model failed its download check for the same reason, so new installs couldn't tell the people on a call apart
+- Fix: a meeting deleted on the iPhone left its kept audio on the Mac
+- Fix: an edit or deletion from the iPhone could reach a meeting while the Mac was still recording it, replacing the live transcript; it now waits until the recording stops
 
 ## 0.1.1 (2026-12-21)
 
