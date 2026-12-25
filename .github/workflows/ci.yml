@@ -30,7 +30,7 @@ jobs:
       - name: Python syntax
         run: git ls-files -z '*.py' | xargs -0 python3 -m py_compile
 
-  # The engine and sync crates on Linux: cheap runners, and the same build cloud agents use.
+  # The whole workspace on Linux, where it also ships. Warnings fail the build.
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -38,14 +38,12 @@ jobs:
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Install ALSA headers
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      # dead_code is left to the macOS job: on Linux, code whose only callers are
-      # macOS-only looks unused.
-      - name: Clippy (core, sync)
-        run: cargo clippy -p milkrice-core -p milkrice-sync --all-targets --all-features -- -D warnings -A dead_code
-      - name: Test (core, sync)
-        run: cargo test -p milkrice-core -p milkrice-sync --all-features
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y cmake libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libpulse-dev
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-features
       - name: Test (sync without the desktop feature)
         run: cargo test -p milkrice-sync
       # Runners are on UTC, where a local-midnight bug can't show. Calendar dates are checked
@@ -60,7 +58,7 @@ jobs:
       - name: Unused dependencies
         run: cargo machete
 
-  # The whole workspace where it ships. Warnings fail the build.
+  # The whole workspace on macOS. Warnings fail the build.
   macos:
     runs-on: macos-latest
     steps:

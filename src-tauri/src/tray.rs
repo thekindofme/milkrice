@@ -1,4 +1,4 @@
-//! Menu bar presence: quick start/stop and meeting prompts without opening the window.
+//! Menu bar (macOS) or system tray (Linux) presence: quick start/stop and meeting prompts without opening the window.
 use crate::state::AppState;
 use crate::{recorder, scheduler};
 use tauri::image::Image;
@@ -9,8 +9,15 @@ use milkrice_core::CalEvent;
 use tauri::{AppHandle, Emitter, Manager};
 
 const TRAY_ID: &str = "milkrice-tray";
+/// Black, for macOS to tint to suit the menu bar.
+#[cfg(target_os = "macos")]
 const ICON: &[u8] = include_bytes!("../icons/tray.png");
+/// Linux panels don't tint, so use the coloured icon, which shows on light and dark.
+#[cfg(not(target_os = "macos"))]
+const ICON: &[u8] = include_bytes!("../icons/128x128.png");
 const ICON_REC: &[u8] = include_bytes!("../icons/tray-rec.png");
+/// What to call it when talking to the user.
+pub const PLACE: &str = if cfg!(target_os = "macos") { "the menu bar" } else { "the tray" };
 
 pub fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {

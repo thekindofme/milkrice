@@ -4,6 +4,7 @@
 for bin in \
   /opt/homebrew/bin/milkrice \
   /usr/local/bin/milkrice \
+  /usr/bin/milkrice \
   "$HOME/.local/bin/milkrice" \
   /Applications/Milkrice.app/Contents/MacOS/milkrice-cli \
   "$HOME/Applications/Milkrice.app/Contents/MacOS/milkrice-cli"; do
@@ -14,6 +15,6 @@ done
 if bin=$(command -v milkrice 2>/dev/null); then
   exec "$bin" mcp "$@"
 fi
-echo "Milkrice isn't installed. Install it with: brew install --cask thekindofme/tap/milkrice" >&2
-echo "or download it from https://github.com/thekindofme/milkrice/releases/latest" >&2
+[ "$(uname)" = "Darwin" ] && echo "On a Mac, install Milkrice with: brew install --cask thekindofme/tap/milkrice" >&2
+echo "Milkrice isn't installed. Download it from https://github.com/thekindofme/milkrice/releases/latest" >&2
 exit 1

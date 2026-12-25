@@ -4,7 +4,19 @@ All notable changes to Milkrice are recorded here. The format follows [Keep a Ch
 
 ## Unreleased
 
+## 0.2.0 (2026-12-25)
+
+- Milkrice for Linux (x86_64): the same app, with Linux's own audio capture (PipeWire or PulseAudio), calendars (Evolution Data Server), keyring, tray, notifications and packages (.deb, .rpm, AppImage)
+- A meeting being recorded survives more: a sound server that restarts, a microphone that is unplugged, a full disk (the kept audio stops first, the transcript goes on), logging out, and a crash or power cut, after which the kept audio is finished at the next launch
+- Fix: what was said after a gap in the call audio got too early a time in the transcript, out of order with your side
+- Fix: quitting right after "Stop" could lose the last lines and the kept audio
+- Fix: a crash of the window's page left it frozen until Milkrice was restarted
+- The recording timer counts every second
 - The transcript stays quick during long recordings: a new line is added on its own instead of redrawing every line, and text you have selected stays selected
+- Fix: Parakeet v2, Parakeet v3, Canary 180M Flash and Canary 1B v2 failed to download with "HTTP 404" after their publisher reorganized the files. The models are the same, so ones you already have are kept
+- Fix: the speaker-identification model failed its download check for the same reason, so new installs couldn't tell the people on a call apart
+- Fix: a meeting deleted on the iPhone left its kept audio on the Mac
+- Fix: an edit or deletion from the iPhone could reach a meeting while the Mac was still recording it, replacing the live transcript; it now waits until the recording stops
 
 ## 0.1.1 (2026-12-21)
 

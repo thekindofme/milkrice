@@ -5,6 +5,7 @@ A pushed `v*` tag runs `.github/workflows/release.yml` on GitHub's `macos-latest
 - `Milkrice_<version>_aarch64.dmg`
 - `Milkrice.app.tar.gz` and `Milkrice.app.tar.gz.sig` (the updater bundle and its signature; only when the updater key secret exists)
 - `latest.json` (what the in-app updater reads; same condition)
+- `Milkrice_<version>_amd64.deb`, `Milkrice-<version>-1.x86_64.rpm` and `Milkrice_<version>_amd64.AppImage`, each with a `.sig` when the updater key secret exists. A second job on `ubuntu-24.04` adds these after the Mac job, and merges its entries into `latest.json` and `SHA256SUMS.txt`
 - `SHA256SUMS.txt`
 
 Publishing the draft then triggers `.github/workflows/homebrew.yml`, which updates the cask in `thekindofme/homebrew-tap`.
@@ -15,14 +16,14 @@ Without the Apple secrets the build still works but is unsigned, and the release
 
 1. Pick the version (semver). Update it in **all** of: `src-tauri/tauri.conf.json` (`version`), `Cargo.toml` (`[workspace.package] version`) and `.claude-plugin/plugin.json` (`version`; Claude Code plugin users only get updates when it changes). Run `cargo build` so `Cargo.lock` follows.
 2. In `CHANGELOG.md`, rename the Unreleased heading to the version and date, and add a fresh Unreleased section.
-3. Commit, push to `main` and wait for CI to pass.
+3. Check that every speech model still downloads (publishers do remove files): `cargo test -p milkrice-core pinned_file -- --ignored`. Then commit, push to `main` and wait for CI to pass.
 4. Tag and push:
    ```bash
    git tag v0.1.0
    git push origin v0.1.0
    ```
    The workflow fails early if the tag doesn't match `tauri.conf.json`'s version.
-5. When the workflow finishes, open the draft release on GitHub. Check the assets are all there, and (on a clean Mac) that the DMG opens without a Gatekeeper warning.
+5. When the workflow finishes, open the draft release on GitHub. Check the assets are all there, and (on a clean Mac) that the DMG opens without a Gatekeeper warning. On Linux, install the `.deb` and make a test recording.
 6. Click **Publish release**. The Homebrew workflow runs and pushes the new version and checksum to the tap. Check its run in the Actions tab; re-run it by hand with the `tag` input if needed.
 7. Smoke test: `brew update && brew install --cask thekindofme/tap/milkrice`, and from an older build, tray menu > "Check for updates…".
 

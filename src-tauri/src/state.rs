@@ -5,7 +5,7 @@ use milkrice_core::session::Session;
 use milkrice_core::store::Store;
 use milkrice_core::stt::Transcriber;
 use milkrice_core::CalEvent;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -151,6 +151,9 @@ pub struct AppState {
     /// Held from the check for an active recording until the new one is stored, so two starts
     /// (scheduler, tray, UI) can't both begin and leave one session running with no owner.
     pub starting: Mutex<()>,
+    /// Recordings that were stopped and are still being saved, and the signal that one is done.
+    pub finishing: Mutex<usize>,
+    pub finished: Condvar,
     pub downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub providers: Mutex<Option<Vec<ProviderInfo>>>,
     pub events: Mutex<Vec<CalEvent>>,
@@ -183,6 +186,8 @@ impl AppState {
             embedder: Mutex::new(None),
             recording: Mutex::new(None),
             starting: Mutex::new(()),
+            finishing: Mutex::new(0),
+            finished: Condvar::new(),
             downloads: Mutex::new(HashMap::new()),
             providers: Mutex::new(None),
             events: Mutex::new(Vec::new()),

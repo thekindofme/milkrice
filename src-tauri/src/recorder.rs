@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use milkrice_core::diarize::{SpeakerClusterer, SpeakerEmbedder};
 use milkrice_core::llm;
-use milkrice_core::session::{Session, SessionConfig, SessionSink};
+use milkrice_core::session::{CaptureEvent, Session, SessionConfig, SessionSink};
 use milkrice_core::store::Meeting;
 use milkrice_core::stt::Transcriber;
 use milkrice_core::{catalog, models, CalEvent, Segment};
@@ -91,7 +91,7 @@ impl SessionSink for Sink {
         let state = self.app.state::<AppState>();
         match state.store.add_segment(&self.meeting_id, &seg) {
             Ok(id) => seg.id = id,
-            Err(e) => log::error!("saving segment: {e}"),
+            Err(e) => self.warning(&format!("Couldn't save the last line of the transcript: {e}")),
         }
         let _ = self.app.emit("segment", json!({"meeting_id": self.meeting_id, "segment": seg}));
     }
@@ -101,6 +101,13 @@ impl SessionSink for Sink {
     fn warning(&self, msg: &str) {
         log::warn!("{msg}");
         let _ = self.app.emit("warning", msg);
+    }
+    fn capture(&self, event: CaptureEvent) {
+        let _ = self.app.emit("capture", event);
+        if matches!(event, CaptureEvent::Restored { .. }) {
+            // Call audio may only now have started, which the window shows.
+            emit_rec_state(&self.app);
+        }
     }
 }
 
@@ -245,7 +252,7 @@ pub fn emit_rec_state(app: &AppHandle) {
             "meeting_id": r.meeting_id,
             "paused": r.session.is_paused(),
             "elapsed_ms": r.offset_ms + r.session.elapsed_ms(),
-            "system_audio": r.session.system_active,
+            "system_audio": r.session.system_active(),
             "event_end": r.event_end,
             "auto": state.auto_recording.lock().as_deref() == Some(r.meeting_id.as_str()),
         }),
@@ -305,7 +312,7 @@ fn start_locked(app: &AppHandle, meeting_id: &str, event_end: Option<DateTime<Ut
     let session = match std::env::var("MILKRICE_TEST_AUDIO") {
         Ok(dir) => {
             let (rx, handle) = test_audio_source(dir.into())?;
-            Session::from_frames_with(cfg, rx, vec![handle], engine, embedder, sink)?
+            Session::from_frames(cfg, rx, Some(handle), engine, embedder, sink)?
         }
         Err(_) => Session::start(cfg, engine, embedder, sink)?,
     };
@@ -326,10 +333,31 @@ fn start_locked(app: &AppHandle, meeting_id: &str, event_end: Option<DateTime<Ut
     Ok(())
 }
 
+/// Take the active recording to end it. Until `save` is done with it, it counts as finishing.
+fn take_recording(state: &AppState) -> Option<ActiveRecording> {
+    let mut recording = state.recording.lock();
+    let rec = recording.take()?;
+    *state.finishing.lock() += 1;
+    Some(rec)
+}
+
+/// End the session (which transcribes what is still queued) and save the outcome.
+fn save(app: &AppHandle, rec: ActiveRecording) {
+    let state = app.state::<AppState>();
+    let result = rec.session.stop();
+    if let Err(e) = state.store.mark_stopped(&rec.meeting_id, rec.offset_ms + result.duration_ms) {
+        log::error!("closing the meeting: {e:#}");
+    }
+    tidy_speakers(&state, &rec.meeting_id, &result.relabel);
+    state.voiceprints.lock().insert(rec.meeting_id, result.clusterer);
+    *state.finishing.lock() -= 1;
+    state.finished.notify_all();
+}
+
 /// Stop the active recording (if any). Runs the AI pass in the background when enabled.
 pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
     let state = app.state::<AppState>();
-    let Some(rec) = state.recording.lock().take() else { return Ok(()) };
+    let Some(rec) = take_recording(&state) else { return Ok(()) };
     *state.auto_recording.lock() = None;
     emit_rec_state(app);
     let _ = app.emit("rec-state", json!({"recording": false, "finishing": rec.meeting_id}));
@@ -337,11 +365,7 @@ pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
     std::thread::spawn(move || {
         let state = app2.state::<AppState>();
         let id = rec.meeting_id.clone();
-        let offset = rec.offset_ms;
-        let result = rec.session.stop();
-        let _ = state.store.mark_stopped(&id, offset + result.duration_ms);
-        tidy_speakers(&state, &id, &result.relabel);
-        state.voiceprints.lock().insert(id.clone(), result.clusterer);
+        save(&app2, rec);
         let _ = app2.emit("meeting-updated", json!({"id": id}));
         emit_rec_state(&app2);
         crate::export::schedule(&app2, &id);
@@ -355,22 +379,17 @@ pub fn stop(app: &AppHandle, run_ai: bool) -> Result<()> {
     Ok(())
 }
 
-/// Stop and wait (bounded) so quitting, restarting or deleting never loses the end of a meeting.
+/// Stop and wait (bounded) so quitting, restarting or deleting never loses the end of a meeting,
+/// including one that was stopped a moment ago and is still being saved.
 pub fn stop_and_wait(app: &AppHandle, timeout: std::time::Duration) {
     let state = app.state::<AppState>();
-    let Some(rec) = state.recording.lock().take() else { return };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let app2 = app.clone();
-    std::thread::spawn(move || {
-        let state = app2.state::<AppState>();
-        let result = rec.session.stop();
-        let _ = state.store.mark_stopped(&rec.meeting_id, rec.offset_ms + result.duration_ms);
-        tidy_speakers(&state, &rec.meeting_id, &result.relabel);
-        state.voiceprints.lock().insert(rec.meeting_id.clone(), result.clusterer);
-        let _ = tx.send(());
-    });
-    if rx.recv_timeout(timeout).is_err() {
-        log::warn!("recording did not finish within {timeout:?}; the startup sweep will close it");
+    if let Some(rec) = take_recording(&state) {
+        let app = app.clone();
+        std::thread::spawn(move || save(&app, rec));
+    }
+    let mut finishing = state.finishing.lock();
+    if state.finished.wait_while_for(&mut finishing, |n| *n > 0, timeout).timed_out() {
+        log::warn!("recording did not finish within {timeout:?}; the next launch will");
     }
 }
 
@@ -389,7 +408,7 @@ pub fn auto_started(app: &AppHandle, ev: &CalEvent) {
     let id = state.recording.lock().as_ref().map(|r| r.meeting_id.clone());
     *state.auto_recording.lock() = id.clone();
     let title = if ev.title.trim().is_empty() { "Untitled meeting" } else { ev.title.trim() };
-    notify(app, &format!("Recording automatically: {title}"), "Auto-record is on. Stop or turn it off from the menu bar or the Milkrice window.");
+    notify(app, &format!("Recording automatically: {title}"), &format!("Auto-record is on. Stop or turn it off from {} or the Milkrice window.", crate::tray::PLACE));
     let _ = app.emit("auto-recording", json!({"meeting_id": id, "title": title}));
     emit_rec_state(app);
 }
@@ -595,7 +614,7 @@ pub fn selftest(app: AppHandle, dir: std::path::PathBuf) {
             let (tx, rx) = milkrice_core::bounded(64);
             let last_speech = Arc::new(Mutex::new(Instant::now()));
             let sink = Arc::new(Sink { app: app.clone(), meeting_id: m.id.clone(), last_speech });
-            let session = Session::from_frames(SessionConfig::default(), rx, engine, embedder, sink)?;
+            let session = Session::from_frames(SessionConfig::default(), rx, None, engine, embedder, sink)?;
             state.store.mark_started(&m.id)?;
             for i in (0..mic.len().max(sys.len())).step_by(1600) {
                 for (src, b) in [(milkrice_core::AudioSource::Mic, &mic), (milkrice_core::AudioSource::System, &sys)] {
@@ -754,7 +773,11 @@ pub fn swap_input(app: &AppHandle) -> Result<()> {
     let Some(rec) = state.recording.lock().take() else { return Ok(()) };
     let id = rec.meeting_id.clone();
     let res = rec.session.stop();
-    state.store.mark_stopped(&id, rec.offset_ms + res.duration_ms)?;
     state.voiceprints.lock().insert(id.clone(), res.clusterer);
-    start_locked(app, &id, rec.event_end)
+    state
+        .store
+        .mark_stopped(&id, rec.offset_ms + res.duration_ms)
+        .and_then(|()| start_locked(app, &id, rec.event_end))
+        // Nothing is recording any more, and the window has to show that.
+        .inspect_err(|_| emit_rec_state(app))
 }

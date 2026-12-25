@@ -1,6 +1,8 @@
+mod cli;
 mod commands;
 mod export;
 mod ics;
+mod open;
 mod recorder;
 mod scheduler;
 mod state;
@@ -8,9 +10,11 @@ mod sync;
 mod tray;
 mod updater;
 
+use anyhow::Context;
 use state::AppState;
 use std::sync::Arc;
-use tauri::{Manager, RunEvent, WindowEvent};
+use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 pub fn run() {
     init_logging();
@@ -22,24 +26,23 @@ pub fn run() {
     // Use CoreML/Metal acceleration where the engine supports it.
     transcribe_rs_accel();
 
-    let store = Arc::new(milkrice_core::store::Store::open_default().expect("open database"));
-    // Notes opened from an upcoming event but never used don't pile up in the list.
-    match store.purge_empty_drafts(None) {
-        Ok(n) if n > 0 => eprintln!("removed {n} empty draft notes"),
-        _ => {}
-    }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show_main(app)))
+        // After the single-instance check, which ends a second copy of the app: opening the data
+        // closes any meeting still marked as recording. Before the window, which asks for it.
+        .plugin(tauri::plugin::Builder::<_, ()>::new("milkrice-data").setup(|app, _| Ok(open_data(app)?)).build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::Builder::new().macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent).build())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState::new(store))
         .setup(|app| {
             let handle = app.handle().clone();
             log::info!("{}", commands::build_summary(&handle.config().identifier));
             tray::init(&handle)?;
+            quit_when_asked(handle.clone());
+            #[cfg(target_os = "linux")]
+            reload_crashed_page(&handle)?;
             migrate_login_item(&handle);
             if let Ok(dir) = std::env::var("MILKRICE_SELFTEST") {
                 recorder::selftest(handle.clone(), dir.into());
@@ -48,9 +51,19 @@ pub fn run() {
             if let Some(secs) = std::env::var("MILKRICE_TEST_EVENT").ok().and_then(|v| v.parse().ok()) {
                 recorder::calendar_selftest(handle.clone(), secs);
             }
-            // Opt-in recordings: enforce the retention window.
             let days = handle.state::<AppState>().settings().audio_retention_days;
+            let unfinished = unfinished_recordings(&handle);
+            let app = handle.clone();
             std::thread::spawn(move || {
+                for u in unfinished {
+                    let id = u.meeting_id.clone();
+                    match u.finish() {
+                        Ok(p) => log::info!("finished a recording that was cut off: {}", p.display()),
+                        Err(e) => log::error!("couldn't finish a recording that was cut off: {e:#}"),
+                    }
+                    let _ = app.emit("meeting-updated", serde_json::json!({"id": id}));
+                }
+                // Opt-in recordings: enforce the retention window.
                 let n = milkrice_core::audio_rec::enforce_retention(days);
                 if n > 0 {
                     log::info!("deleted {n} recordings older than {days} days");
@@ -68,7 +81,7 @@ pub fn run() {
             // If the app was moved, ~/.local/bin/milkrice may point at the old location: fix it.
             std::thread::spawn(|| {
                 let home = dirs::home_dir().unwrap_or_default();
-                if milkrice_core::agents_install::repair_cli_link(&home, commands::cli_path().as_deref()) {
+                if milkrice_core::agents_install::repair_cli_link(&home, cli::shipped().as_deref()) {
                     log::info!("repointed ~/.local/bin/milkrice at this app");
                 }
             });
@@ -76,7 +89,7 @@ pub fn run() {
             {
                 let h = handle.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(8));
+                    std::thread::sleep(Duration::from_secs(8));
                     updater::check(&h, false);
                 });
             }
@@ -97,6 +110,7 @@ pub fn run() {
             commands::permissions,
             commands::grant_permission,
             commands::open_permission_settings,
+            commands::revoke_calendar_access,
             commands::restart_app,
             commands::input_devices,
             commands::audio_devices,
@@ -164,11 +178,20 @@ pub fn run() {
             commands::sync_pair_cancel,
             commands::sync_now,
             commands::sync_leave,
-        ])
+        ]);
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|page| {
+        if page_can_reload() {
+            if let Err(e) = page.reload() {
+                log::error!("couldn't reload the window: {e}");
+            }
+        }
+    });
+    builder
         .build(tauri::generate_context!())
         .expect("error while building Milkrice")
         .run(|app, event| match event {
-            // Closing the window keeps Milkrice in the menu bar so it can catch meetings.
+            // Closing the window keeps Milkrice in the menu bar or tray so it can catch meetings.
             RunEvent::WindowEvent { label, event: WindowEvent::CloseRequested { api, .. }, .. } if label == "main" => {
                 api.prevent_close();
                 if let Some(w) = app.get_webview_window("main") {
@@ -178,10 +201,80 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => tray::show_main(app),
             RunEvent::ExitRequested { .. } => {
-                recorder::stop_and_wait(app, std::time::Duration::from_secs(20));
+                recorder::stop_and_wait(app, Duration::from_secs(20));
             }
             _ => {}
         });
+}
+
+fn open_data(app: &tauri::AppHandle) -> anyhow::Result<()> {
+    let store = milkrice_core::store::Store::open_default()
+        .context("opening the database")
+        .inspect_err(|e| log::error!("{e:#}"))?;
+    // Notes opened from an upcoming event but never used don't pile up in the list.
+    match store.purge_empty_drafts(None) {
+        Ok(0) => {}
+        Ok(n) => log::info!("removed {n} empty draft notes"),
+        Err(e) => log::warn!("couldn't remove empty draft notes: {e}"),
+    }
+    app.manage(AppState::new(Arc::new(store)));
+    Ok(())
+}
+
+/// Kept recordings that a crash or power cut left open. Their meetings are made as long as the
+/// recording first, or resuming one could record into the same file.
+fn unfinished_recordings(app: &tauri::AppHandle) -> Vec<milkrice_core::audio_rec::Unfinished> {
+    let mut found = milkrice_core::audio_rec::unfinished();
+    found.retain(|u| {
+        app.state::<AppState>()
+            .store
+            .extend_duration(&u.meeting_id, u.end_ms)
+            .inspect_err(|e| log::error!("couldn't update the length of meeting {}: {e}", u.meeting_id))
+            .is_ok()
+    });
+    found
+}
+
+/// The page runs in a process of its own. If that dies (out of memory, a graphics driver fault) the
+/// window would stay a frozen picture while recording goes on behind it, so it is loaded again,
+/// unless that is what crashed it.
+fn page_can_reload() -> bool {
+    static LAST_CRASH: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+    let again = LAST_CRASH.lock().replace(Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+    log::error!("the window's page crashed{}", if again { " again; leaving it" } else { "; loading it again" });
+    !again
+}
+
+#[cfg(target_os = "linux")]
+fn reload_crashed_page(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use webkit2gtk::WebViewExt;
+    let Some(window) = app.get_webview_window("main") else { return Ok(()) };
+    window.with_webview(|page| {
+        page.inner().connect_web_process_terminated(|page, _| {
+            if page_can_reload() {
+                page.reload();
+            }
+        });
+    })
+}
+
+/// Logging out, shutting down and `kill` end the app with a signal: quit properly, so that a
+/// recording in progress is saved.
+fn quit_when_asked(app: tauri::AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    for kind in [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::hangup()] {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            match signal(kind) {
+                Ok(mut asked) => {
+                    asked.recv().await;
+                    log::info!("asked to quit (signal {})", kind.as_raw_value());
+                    app.exit(0);
+                }
+                Err(e) => log::warn!("can't listen for signal {}: {e}", kind.as_raw_value()),
+            }
+        });
+    }
 }
 
 fn transcribe_rs_accel() {
@@ -212,7 +305,7 @@ fn migrate_login_item(app: &tauri::AppHandle) {
     }
 }
 
-/// Log to ~/Library/Application Support/Milkrice/milkrice.log (rotated at 5 MB) and stderr.
+/// Log to milkrice.log in the data folder (rotated at 5 MB) and stderr.
 fn init_logging() {
     use std::io::Write;
     let path = milkrice_core::paths::data_dir().join("milkrice.log");

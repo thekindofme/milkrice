@@ -1,18 +1,21 @@
-//! `milkrice-sync`: the Mac side of iPhone sync.
+//! `milkrice-sync`: the desktop side of iPhone sync.
 //!
-//!   milkrice-sync init [--folder PATH]   create the encrypted vault (default: iCloud Drive/Milkrice Sync)
+//!   milkrice-sync init [--folder PATH]   create the encrypted vault (on a Mac, default: iCloud Drive/Milkrice Sync)
 //!   milkrice-sync pair                   show a QR code, confirm the 6-digit code, hand the key to the phone
-//!   milkrice-sync sync                   one pass: export Mac meetings, import iPhone meetings
+//!   milkrice-sync sync                   one pass: export this computer's meetings, import iPhone meetings
 //!   milkrice-sync serve [--every SECS]   keep syncing, and write notes the iPhone asks for with your AI
 //!   milkrice-sync status                 folder, devices, meetings
 //!
 //! Data lives in the Milkrice data folder (`MILKRICE_HOME` overrides it, as for the app).
-//! The vault key is kept in the macOS login keychain, never in the sync folder. The Milkrice app
+//! The vault key is kept in the login keychain (macOS) or desktop keyring (Linux), never in the sync folder. The Milkrice app
 //! does all of this itself (Settings › iPhone sync); quit it before running `serve` here.
 use anyhow::{Context, Result};
 use chrono::Utc;
-use milkrice_core::{llm, paths, store::Store, types::Segment};
-use milkrice_sync::desktop::{self, Pairing};
+use milkrice_core::{llm, paths, store::Store, types::Segment, THIS_COMPUTER};
+use milkrice_sync::{
+    desktop::{self, Pairing},
+    keyring,
+};
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -20,7 +23,7 @@ use std::time::{Duration, Instant};
 
 fn init(folder: Option<PathBuf>) -> Result<()> {
     let cfg = desktop::init(folder)?;
-    println!("Created an encrypted Milkrice vault in\n  {}\nThe key is in this Mac's keychain (\"{}\"). Next: `milkrice-sync pair`.", cfg.folder.display(), desktop::KEYCHAIN_SERVICE);
+    println!("Created an encrypted Milkrice vault in\n  {}\nThe key is in {THIS_COMPUTER}'s {} (\"{}\"). Next: `milkrice-sync pair`.", cfg.folder.display(), keyring::NAME, keyring::SERVICE);
     Ok(())
 }
 
@@ -63,9 +66,9 @@ fn provider() -> Option<(llm::Provider, String)> {
     Some((p, s.get("provider_model").and_then(|m| m.as_str()).unwrap_or("").to_string()))
 }
 
-/// Write notes for a meeting the iPhone asked about, with the AI chosen in the Mac app.
+/// Write notes for a meeting the iPhone asked about, with the AI chosen in the desktop app.
 fn write_notes(store: &Store, id: &str) -> Result<String> {
-    let (p, model) = provider().context("no AI is chosen in Milkrice for Mac yet (Settings › AI), so notes stay unwritten")?;
+    let (p, model) = provider().context("no AI is chosen in Milkrice yet (Settings › AI), so notes stay unwritten")?;
     let m = store.get_meeting(id)?.context("meeting vanished")?;
     let segs: Vec<Segment> = store.segments(id)?;
     if m.title.trim().is_empty() {
@@ -116,7 +119,7 @@ fn status() -> Result<()> {
     let cfg = desktop::config()?;
     let vault = desktop::open_vault(&cfg)?;
     let s = desktop::status(&cfg, &vault)?;
-    println!("Folder:  {}\nThis Mac: {} ({})", s.folder.display(), s.device_name, &cfg.device_id[..8]);
+    println!("Folder:  {}\nHere:    {} ({})", s.folder.display(), s.device_name, &cfg.device_id[..8]);
     for d in &s.devices {
         println!("Device:  {} · {} · last seen {} ({})", d.name, d.kind, d.last_seen, &d.id[..8.min(d.id.len())]);
     }
@@ -143,12 +146,12 @@ fn main() -> Result<()> {
     }
 }
 
-const HELP: &str = "milkrice-sync: end-to-end encrypted sync between Milkrice for Mac and iPhone
+const HELP: &str = "milkrice-sync: end-to-end encrypted sync between Milkrice on your computer and iPhone
 
-  milkrice-sync init [--folder PATH]   create the vault (default: iCloud Drive/Milkrice Sync)
+  milkrice-sync init [--folder PATH]   create the vault (on a Mac, default: iCloud Drive/Milkrice Sync)
   milkrice-sync pair [--timeout SECS]  pair an iPhone: QR code + matching 6-digit code
   milkrice-sync sync                   one sync pass
   milkrice-sync serve [--every SECS]   keep syncing; write notes the iPhone asks for with your AI
   milkrice-sync status                 folder, devices and what's synced
 
-The folder only ever holds sealed files. The key stays in this Mac's keychain.";
+The folder only ever holds sealed files. The key stays in the keychain (macOS) or keyring (Linux).";

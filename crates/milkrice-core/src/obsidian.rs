@@ -2,6 +2,7 @@
 //!
 //! One file per meeting. Milkrice only rewrites the block between its markers, so anything the
 //! user adds above or below in Obsidian survives every re-export.
+use crate::THIS_COMPUTER;
 use crate::llm::speaker_name;
 use crate::store::Meeting;
 use crate::paths::{read_optional, write_atomic};
@@ -46,10 +47,27 @@ pub struct Vault {
 
 /// Vaults Obsidian knows about (from its own config), most recently used first.
 pub fn detect_vaults() -> Vec<Vault> {
-    let cfg = dirs::home_dir().unwrap_or_default().join("Library/Application Support/obsidian/obsidian.json");
-    let Ok(text) = std::fs::read_to_string(cfg) else { return vec![] };
+    let home = dirs::home_dir().unwrap_or_default();
+    // The native, Flatpak and Snap builds each keep their own.
+    let configs: &[&str] = if cfg!(target_os = "macos") {
+        &["Library/Application Support/obsidian/obsidian.json"]
+    } else {
+        &[
+            ".config/obsidian/obsidian.json",
+            ".var/app/md.obsidian.Obsidian/config/obsidian/obsidian.json",
+            "snap/obsidian/current/.config/obsidian/obsidian.json",
+        ]
+    };
+    let mut out: Vec<(i64, Vault)> = configs.iter().flat_map(|c| vaults_in(&home.join(c))).collect();
+    out.sort_by_key(|x| std::cmp::Reverse(x.0));
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// The vaults one Obsidian config lists, with when each was last used.
+fn vaults_in(config: &Path) -> Vec<(i64, Vault)> {
+    let Ok(text) = std::fs::read_to_string(config) else { return vec![] };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return vec![] };
-    let mut out: Vec<(i64, Vault)> = v["vaults"]
+    v["vaults"]
         .as_object()
         .map(|m| {
             m.values()
@@ -63,9 +81,7 @@ pub fn detect_vaults() -> Vec<Vault> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    out.sort_by_key(|x| std::cmp::Reverse(x.0));
-    out.into_iter().map(|x| x.1).collect()
+        .unwrap_or_default()
 }
 
 fn sanitize(s: &str) -> String {
@@ -117,7 +133,7 @@ fn render_block(m: &Meeting, segs: &[Segment], opts: &ExportOptions) -> String {
     let _ = writeln!(o, "{}\n", if m.notes.trim().is_empty() { "_No notes taken._" } else { m.notes.trim() });
     if opts.include_transcript && !segs.is_empty() {
         let model = if m.stt_model.is_empty() { "a local speech model".to_string() } else { m.stt_model.clone() };
-        let _ = writeln!(o, "## Transcript\n> [!quote]- Transcript ({} lines · speech-to-text by {model} on this Mac)", segs.len());
+        let _ = writeln!(o, "## Transcript\n> [!quote]- Transcript ({} lines · speech-to-text by {model} on {THIS_COMPUTER})", segs.len());
         let mut last: Option<&str> = None;
         for s in segs.iter().filter(|s| !s.text.trim().is_empty()) {
             let name = speaker_name(&s.speaker, &m.speakers);

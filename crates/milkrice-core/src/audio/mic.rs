@@ -55,6 +55,18 @@ pub fn list_input_devices() -> Vec<String> {
     names
 }
 
+pub fn default_devices() -> (Option<String>, Option<String>) {
+    // CoreAudio can block while a permission prompt is pending: never hang the caller.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let host = cpal::default_host();
+        let i = host.default_input_device().and_then(|d| d.name().ok());
+        let o = host.default_output_device().and_then(|d| d.name().ok());
+        let _ = tx.send((i, o));
+    });
+    rx.recv_timeout(ENUMERATE_TIMEOUT).unwrap_or((None, None))
+}
+
 fn find_device(name: Option<&str>) -> Result<cpal::Device> {
     let host = cpal::default_host();
     match name {

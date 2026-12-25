@@ -59,7 +59,7 @@ MAX_LINES = {
     "crates/milkrice-core/src/agents_install.rs": 1550,
     "site/css/site.css": 1100,
     "src-tauri/src/commands.rs": 1100,
-    "crates/milkrice-core/src/store.rs": 1100,
+    "crates/milkrice-core/src/store.rs": 1000,
     "crates/milkrice-core/src/session.rs": 1000,
 }
 SIZE_CHECKED_SUFFIXES = {".rs", ".js", ".css", ".py", ".sh"}

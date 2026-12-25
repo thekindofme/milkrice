@@ -49,6 +49,13 @@ struct Prop {
     value: String,
 }
 
+/// GNOME's calendar service writes time zones as `/freeassociation.sourceforge.net/Europe/Paris`:
+/// keep the part that names a zone. Anything else is returned as it is.
+fn zone_name(tzid: &str) -> &str {
+    let known = |z: &&str| z.parse::<chrono_tz::Tz>().is_ok();
+    std::iter::successors(Some(tzid), |t| t.split_once('/').map(|(_, rest)| rest)).find(known).unwrap_or(tzid)
+}
+
 /// Unfold continuation lines and split into properties.
 fn props(text: &str) -> Vec<Prop> {
     let mut lines: Vec<String> = Vec::new();
@@ -82,7 +89,11 @@ fn props(text: &str) -> Vec<Prop> {
             let name = parts.next()?.to_ascii_uppercase();
             let params = parts
                 .filter_map(|p| p.split_once('='))
-                .map(|(k, v)| (k.to_ascii_uppercase(), v.trim_matches('"').to_string()))
+                .map(|(k, v)| (k.to_ascii_uppercase(), v.trim_matches('"')))
+                .map(|(k, v)| {
+                    let v = if k == "TZID" { zone_name(v) } else { v };
+                    (k, v.to_string())
+                })
                 .collect();
             Some(Prop { name, params, value: value.to_string() })
         })
@@ -398,6 +409,18 @@ mod tests {
     use super::*;
 
     const FEED: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:pilates1\r\nSUMMARY:Pilates (online)\r\nDTSTART;TZID=Australia/Melbourne:20261101T094500\r\nDTEND;TZID=Australia/Melbourne:20261101T104500\r\nRRULE:FREQ=WEEKLY;BYDAY=SU\r\nEXDATE;TZID=Australia/Melbourne:20261108T094500\r\nORGANIZER;CN=Ana Lima:mailto:ana@example.com\r\nATTENDEE;CN=Alex;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nX-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:pilates1\r\nRECURRENCE-ID;TZID=Australia/Melbourne:20261115T094500\r\nSUMMARY:Pilates (moved)\r\nDTSTART;TZID=Australia/Melbourne:20261115T110000\r\nDTEND;TZID=Australia/Melbourne:20261115T120000\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:sync2\r\nSUMMARY:Design sync\\, weekly\r\nDTSTART:20261103T230000Z\r\nDTEND:20261103T233000Z\r\nDESCRIPTION:Join: https://zoom.us/j/123?pwd=abc\\nThanks\r\nATTENDEE;CN=Priya;PARTSTAT=ACCEPTED:mailto:priya@example.com\r\nATTENDEE;PARTSTAT=DECLINED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn reads_time_zones_the_way_gnome_writes_them() {
+        assert_eq!(zone_name("/freeassociation.sourceforge.net/Europe/Paris"), "Europe/Paris");
+        assert_eq!(zone_name("America/Argentina/Buenos_Aires"), "America/Argentina/Buenos_Aires");
+        assert_eq!(zone_name("/freeassociation.sourceforge.net/America/Argentina/Buenos_Aires"), "America/Argentina/Buenos_Aires");
+        assert_eq!(zone_name("Custom/Zone"), "Custom/Zone");
+        let ev = "BEGIN:VEVENT\nUID:a\nSUMMARY:Standup\nDTSTART;TZID=/freeassociation.sourceforge.net/Europe/Paris:20261103T090000\nRRULE:FREQ=DAILY\nEND:VEVENT\n";
+        let from = Utc.with_ymd_and_hms(2026, 11, 4, 0, 0, 0).unwrap();
+        let evs = parse(ev, "Work", None, from, from + chrono::Duration::days(1));
+        assert_eq!(evs.iter().map(|e| e.start).collect::<Vec<_>>(), [Utc.with_ymd_and_hms(2026, 11, 4, 8, 0, 0).unwrap()]);
+    }
 
     #[test]
     fn expands_recurrence_exdate_and_override() {
