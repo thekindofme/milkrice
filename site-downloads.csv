@@ -253,8 +253,12 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-24,site,,,nav,/,,US,windows,1
 2026-12-24,site,,,nav,/,,ZA,linux,1
 2026-12-25,direct,,,cta,,,JP,mac,1
+2026-12-25,direct,,,cta,,,NL,android,1
+2026-12-25,direct,,,faq,,,NL,android,1
 2026-12-25,direct,,,faq,,,US,mac,1
+2026-12-25,direct,,,hero,,,NL,android,1
 2026-12-25,direct,,,hero,,,US,mac,1
+2026-12-25,direct,,,nav,,,NL,android,1
 2026-12-25,direct,,,nav,,,US,mac,1
 2026-12-25,site,,,cta,/,,GB,windows,1
 2026-12-25,site,,,cta,/,,US,linux,1
@@ -264,3 +268,7 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-25,site,,,hero,/,,US,linux,1
 2026-12-25,site,,,nav,/,,GB,windows,1
 2026-12-25,site,,,nav,/,,US,linux,1
+2026-12-26,direct,,,cta,,,FR,mac,1
+2026-12-26,direct,,,faq,,,US,mac,1
+2026-12-26,direct,,,hero,,,DE,mac,1
+2026-12-26,direct,,,nav,,,US,mac,1
