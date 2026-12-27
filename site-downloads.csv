@@ -272,3 +272,9 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-26,direct,,,faq,,,US,mac,1
 2026-12-26,direct,,,hero,,,DE,mac,1
 2026-12-26,direct,,,nav,,,US,mac,1
+2026-12-27,direct,,,cta,,,US,mac,1
+2026-12-27,direct,,,faq,,,US,mac,1
+2026-12-27,direct,,,hero,,,GB,mac,1
+2026-12-27,direct,,,nav,,,GB,mac,1
+2026-12-27,site,,,hero,/,,ZA,linux,2
+2026-12-27,site,,,nav,/,,ZA,linux,2
