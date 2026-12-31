@@ -67,7 +67,6 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-15,direct,,,hero,,,US,windows,1
 2026-12-15,direct,,,nav,,,US,windows,1
 2026-12-16,direct,,,faq,,,TN,windows,1
-2026-12-17,direct,,,hero,,,SG,mac,1
 2026-12-17,direct,,,nav,,,SG,windows,1
 2026-12-18,direct,,,cta,,,JP,mac,1
 2026-12-19,direct,,,cta,,,BE,linux,1
@@ -295,6 +294,14 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-29,site,,,nav,/,,CA,mac,2
 2026-12-29,site,,,nav,/,,GB,windows,1
 2026-12-30,direct,,,cta,,,JP,mac,1
+2026-12-30,direct,,,cta,,,MT,ios,1
+2026-12-30,direct,,,cta,,,US,mac,1
 2026-12-30,direct,,,faq,,,FR,mac,1
+2026-12-30,direct,,,faq,,,GB,ios,1
+2026-12-30,direct,,,faq,,,US,mac,1
 2026-12-30,direct,,,hero,,,FR,mac,1
-2026-12-30,direct,,,nav,,,US,mac,1
+2026-12-30,direct,,,hero,,,UA,ios,1
+2026-12-30,direct,,,hero,,,US,mac,1
+2026-12-30,direct,,,nav,,,SK,windows,1
+2026-12-30,direct,,,nav,,,US,mac,2
+2026-12-31,direct,,,nav,,,CN,windows,1
