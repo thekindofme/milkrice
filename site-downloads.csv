@@ -304,4 +304,13 @@ date,source,medium,campaign,button,page,referrer,country,platform,clicks
 2026-12-30,direct,,,hero,,,US,mac,1
 2026-12-30,direct,,,nav,,,SK,windows,1
 2026-12-30,direct,,,nav,,,US,mac,2
+2026-12-31,direct,,,cta,,,JP,mac,1
+2026-12-31,direct,,,cta,,,US,windows,1
+2026-12-31,direct,,,faq,,,FR,mac,1
+2026-12-31,direct,,,faq,,,US,windows,1
+2026-12-31,direct,,,hero,,,US,mac,1
+2026-12-31,direct,,,hero,,,US,windows,1
 2026-12-31,direct,,,nav,,,CN,windows,1
+2026-12-31,direct,,,nav,,,US,mac,1
+2026-12-31,direct,,,nav,,,US,windows,1
+2027-01-01,site,,,hero,/,,US,windows,1
